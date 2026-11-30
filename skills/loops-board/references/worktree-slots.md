@@ -19,6 +19,18 @@ project's `PROJECTS.md` entry differs, they win.
   owner may rebase it onto the integration branch and push it `--force-with-lease`.
 - **Opt-out.** A project whose `PROJECTS.md` entry says it works in the main checkout
   has no slots: work there, on the integration branch, and skip the rest of this file.
+- **Owner-requested work in the starting checkout.** Errands never need a slot. A
+  work-stream may also skip the slot and stay in the checkout where the session started,
+  even on the integration branch, when all of these hold:
+  - the owner, attended and in this session, asked for the change to be made there;
+  - it changes no application code, infrastructure, shared package or generated runtime
+    output: documentation, agent instructions and settings qualify by that effect, not
+    by file type, and a project's `PROJECTS.md` entry may name paths that never qualify;
+  - the integration branch has a remote, so the change can wait locally for review.
+
+  It stays a work-stream with its board item, quality gate and review. Commit it, but push
+  the integration branch only after its review has passed or the owner waived it. Unattended
+  work never uses this exception.
 
 ## Choosing a slot
 
