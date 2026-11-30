@@ -3010,25 +3010,83 @@ describe("cli-review persona engine (C2/C3)", () => {
     }
   });
 
-  test("round 2 is the single confirmation persona on its own model and effort", () => {
-    const { repository } = createReviewRepository();
-    const dataRepo = createPersonaDataRepo();
-    expect(
-      runStart(repository, dataRepo, "persona-item", "master", {FAKE_FINDINGS_JSON: finding("P1")}).status,
-    ).toBe(0);
-    expect(
-      runDisposition(repository, "persona-item", "E1-R1-F1", "accepted", "fix it", ["--data-repo", dataRepo]).status,
-    ).toBe(0);
-    writeFileSync(`${repository}/change.txt`, "review me, fixed\n");
-    git(repository, ["add", "change.txt"]);
-    git(repository, ["commit", "-q", "-m", "Fix boundary"]);
-    const second = runStart(repository, dataRepo, "persona-item", "master");
-    expect(second.status).toBe(0);
-    const ledger = readItemLedger(repository, "persona-item");
-    const passes = ledger.rounds[1].audit.passes;
-    expect(passes.map((pass: any) => pass.pass)).toEqual(["confirmation"]);
-    expect(passes[0].model).toBe("terra-model");
-    expect(passes[0].effort).toBe("medium");
+  describe("full confirmation rounds", () => {
+    // A confirmation persona asked to cover a large full range alone reported only the
+    // files it read and failed every attempt; the round-1 personas cover the full range.
+    function confirmationSetup(): { repository: string; dataRepo: string } {
+      const { repository } = createReviewRepository();
+      const dataRepo = createPersonaDataRepo();
+      expect(
+        runStart(repository, dataRepo, "persona-item", "master", {FAKE_FINDINGS_JSON: finding("P1")}).status,
+      ).toBe(0);
+      expect(
+        runDisposition(repository, "persona-item", "E1-R1-F1", "accepted", "fix it", ["--data-repo", dataRepo]).status,
+      ).toBe(0);
+      writeFileSync(`${repository}/fix.txt`, "the fix\n");
+      git(repository, ["add", "fix.txt"]);
+      git(repository, ["commit", "-q", "-m", "Fix boundary"]);
+      return { repository, dataRepo };
+    }
+    const coveredPaths = (round: any, pass: string): string[] =>
+      round.audit.passes.find((entry: any) => entry.pass === pass).coverage.files.map((file: any) => file.path).sort();
+
+    test("round 2 runs the round-1 personas over the full range and confirmation on its own model over the fix delta", () => {
+      const { repository, dataRepo } = confirmationSetup();
+      expect(runStart(repository, dataRepo, "persona-item", "master").status).toBe(0);
+      const round = readItemLedger(repository, "persona-item").rounds[1];
+      expect(round.audit.scope).toBeUndefined();
+      expect(round.audit.manifest.files.map((file: any) => file.path).sort()).toEqual(["change.txt", "fix.txt"]);
+      expect(round.audit.passes.map((pass: any) => pass.pass).sort()).toEqual(["adversarial", "confirmation", "diff"]);
+      const confirmation = round.audit.passes.find((pass: any) => pass.pass === "confirmation");
+      expect(confirmation.model).toBe("terra-model");
+      expect(confirmation.effort).toBe("medium");
+      expect(coveredPaths(round, "diff")).toEqual(["change.txt", "fix.txt"]);
+      expect(coveredPaths(round, "adversarial")).toEqual(["change.txt", "fix.txt"]);
+      expect(coveredPaths(round, "confirmation")).toEqual(["fix.txt"]);
+    });
+
+    test("accepts confirmation coverage of only the fix-delta files it inspected", () => {
+      const { repository, dataRepo } = confirmationSetup();
+      writeFileSync(`${repository}/second-fix.txt`, "more of the fix\n");
+      git(repository, ["add", "second-fix.txt"]);
+      git(repository, ["commit", "-q", "-m", "Fix the other boundary"]);
+      expect(
+        runStart(repository, dataRepo, "persona-item", "master", {FAKE_SKIP_FILE: "1", FAKE_SKIP_FILE_PASS: "confirmation"}).status,
+      ).toBe(0);
+      const round = readItemLedger(repository, "persona-item").rounds[1];
+      expect(coveredPaths(round, "confirmation")).toEqual(["fix.txt"]);
+      expect(coveredPaths(round, "diff")).toEqual(["change.txt", "fix.txt", "second-fix.txt"]);
+    });
+
+    test("still requires full coverage from the full-range personas", () => {
+      const { repository, dataRepo } = confirmationSetup();
+      const result = runStart(repository, dataRepo, "persona-item", "master", {FAKE_SKIP_FILE: "1", FAKE_SKIP_FILE_PASS: "diff"});
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain("diff pass failed: coverage is incomplete");
+    });
+
+    test("with only a confirmation persona keeps it on the full range with complete coverage", () => {
+      const { repository } = createReviewRepository();
+      const dataRepo = createPersonaDataRepo({
+        personas: [{name: "confirmation", fromRound: 1, model: "terra-model"}],
+      });
+      expect(
+        runStart(repository, dataRepo, "persona-item", "master", {FAKE_FINDINGS_JSON: finding("P1")}).status,
+      ).toBe(0);
+      expect(
+        runDisposition(repository, "persona-item", "E1-R1-F1", "accepted", "fix it", ["--data-repo", dataRepo]).status,
+      ).toBe(0);
+      writeFileSync(`${repository}/fix.txt`, "the fix\n");
+      git(repository, ["add", "fix.txt"]);
+      git(repository, ["commit", "-q", "-m", "Fix boundary"]);
+      const skipped = runStart(repository, dataRepo, "persona-item", "master", {FAKE_SKIP_FILE: "1"});
+      expect(skipped.status).toBe(1);
+      expect(skipped.stderr).toContain("confirmation pass failed: coverage is incomplete");
+      expect(runStart(repository, dataRepo, "persona-item", "master").status).toBe(0);
+      const round = readItemLedger(repository, "persona-item").rounds[1];
+      expect(round.audit.passes.map((pass: any) => pass.pass)).toEqual(["confirmation"]);
+      expect(coveredPaths(round, "confirmation")).toEqual(["change.txt", "fix.txt"]);
+    });
   });
 
   describe("scoped confirmation with widening (C2)", () => {

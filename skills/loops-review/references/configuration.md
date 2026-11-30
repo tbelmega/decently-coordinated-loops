@@ -98,9 +98,16 @@ invent your own.
 
 ## Scoped confirmation
 
-`review.confirmation: "full"` reruns every configured pass over the whole range.
+`review.confirmation: "full"` reruns every configured pass over the whole range. Under
+personas, a full confirmation round with a fix delta runs the round-1 personas over the
+whole range, each required to cover every hunk, and the confirmation persona on the fix
+delta, reporting coverage of what it inspected. Without a fix delta, or with no persona
+but confirmation, confirmation covers the whole range itself. A scoped-eligible round
+widened back to full (below) runs the same way.
 `"scoped"` applies only when the previous round has every finding decided, only
 remediation obligations remain, and there is a fix delta; the CLI then runs only the
 obligation-classifying pass on that delta, skipping integration and adversarial passes,
 and records `scope: "remediation-range"`. It no longer looks for regressions outside the
-fix delta: never claim coverage the round did not obtain.
+fix delta: never claim coverage the round did not obtain. Under personas, an eligible
+round widens back to full, recorded as `scope: "full-widened"`, when an open obligation
+is P0 or the fix delta touches more files than the previous round reviewed.

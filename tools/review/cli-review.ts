@@ -1300,10 +1300,12 @@ async function startReview(options: StartOptions): Promise<void> {
           obligations.some((obligation) => obligation.priority === "P0");
       }
       const scopedRange = widenedScope ? undefined : scopedEligible;
-      // A widened round proves the full range with the personas built to cover it, the
-      // round-1 ones; the confirmation persona classifies the obligations and audits the
-      // fix delta, as on a scoped round. Asked to cover a large full range itself, it
-      // reported only the files it read and failed every attempt.
+      // A confirmation round with a fix delta that is not scoped (full, or widened back to
+      // full) proves the full range with the personas built to cover it, the round-1 ones;
+      // the confirmation persona classifies the obligations and audits the fix delta, as on
+      // a scoped round. Asked to cover a large full range itself, it reported only the
+      // files it read and failed every attempt. Without a fix delta the range is the one
+      // round 1 already proved, so confirmation keeps it alone.
       // The personas of this round stay; the round-1 ones join them. Without any
       // persona but confirmation, confirmation keeps the full range itself.
       const fullRangePersonas = [
@@ -1312,12 +1314,12 @@ async function startReview(options: StartOptions): Promise<void> {
           ...(options.personas ?? []).filter((persona) => personaCovers(persona, 1)),
         ]),
       ].filter((persona) => persona.name !== "confirmation");
-      const widenedPersonas =
-        widenedScope && confirmationPersona && fullRangePersonas.length > 0
+      const splitPersonas =
+        !scopedRange && remediationRange && confirmationPersona && fullRangePersonas.length > 0
           ? [confirmationPersona, ...fullRangePersonas]
           : undefined;
       const activePersonas = usingPersonas
-        ? (widenedPersonas ?? (scopedRange && confirmationPersona ? [confirmationPersona] : roundPersonas))
+        ? (splitPersonas ?? (scopedRange && confirmationPersona ? [confirmationPersona] : roundPersonas))
         : [];
       const templates: ReviewPassTemplate[] = usingPersonas
         ? activePersonas.map((persona) => ({
@@ -1451,16 +1453,16 @@ async function startReview(options: StartOptions): Promise<void> {
             context.rewrites,
           )
         : manifest;
-      const fixDeltaManifest = widenedPersonas && scopedEligible
+      const fixDeltaManifest = splitPersonas && remediationRange
         ? createManifest(
             repository,
-            scopedEligible.baseSha,
+            remediationRange.baseSha,
             headSha,
             options.metadataPaths,
             context.references,
             currentPatchIds,
             baseDeltaRange,
-            scopedEligible,
+            remediationRange,
             context.rewrites,
           )
         : undefined;
@@ -1572,8 +1574,8 @@ async function startReview(options: StartOptions): Promise<void> {
         // fails the attempt without killing the sibling processes mid-flight.
         const settled = await Promise.allSettled(
           plannedPasses.map((planned) =>
-            // In a widened round the full-range personas prove every hunk, so the
-            // confirmation persona reports what it inspected of the fix delta.
+            // Where the full-range personas prove every hunk, the confirmation persona
+            // reports what it inspected of the fix delta.
             planned.pass === "confirmation" && fixDeltaManifest
               ? runPlannedPass(planned, fixDeltaManifest, planned.pass === obligationPass, "reported")
               : runPlannedPass(planned, reviewedManifest, planned.pass === obligationPass),
