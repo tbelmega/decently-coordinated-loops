@@ -58,6 +58,44 @@ describe("parseReviewPass", () => {
       .toThrow(/outside the review manifest: src\/elsewhere\.ts/);
   });
 
+  test("accepts reported coverage of part of a remediation-only path, but never outside its hunks", () => {
+    // A fix that exactly reverts a two-hunk file leaves it only in the remediation delta.
+    const revertRound: ReviewManifest = {
+      ...manifest,
+      remediationFiles: [{path: "src/reverted.ts", hunks: ["-3,1 +3,1", "-8,1 +8,1"]}],
+    };
+    const reported = (files: unknown[]): unknown => ({
+      ...(passResult("diff") as Record<string, unknown>),
+      coverage: {files, instructionFiles: ["AGENTS.md"], callsites: []},
+    });
+    const options = {fileCoverage: "reported" as const};
+    expect(
+      parseReviewPass(reported([{path: "src/reverted.ts", hunks: ["-3,1 +3,1"]}]), "diff", revertRound, [], options)
+        .coverage.files,
+    ).toEqual([{path: "src/reverted.ts", hunks: ["-3,1 +3,1"]}]);
+    expect(() =>
+      parseReviewPass(reported([{path: "src/reverted.ts", hunks: ["-5,1 +5,1"]}]), "diff", revertRound, [], options),
+    ).toThrow(/outside the review manifest: src\/reverted\.ts/);
+    expect(() =>
+      parseReviewPass(reported([{path: "src/reverted.ts", hunks: []}]), "diff", revertRound, [], options),
+    ).toThrow(/outside the review manifest: src\/reverted\.ts/);
+    // A delta-only file without textual hunks (a restored binary) is covered by naming it.
+    const binaryRound: ReviewManifest = {...manifest, remediationFiles: [{path: "assets/logo.png", hunks: []}]};
+    expect(
+      parseReviewPass(reported([{path: "assets/logo.png", hunks: []}]), "diff", binaryRound, [], options).coverage.files,
+    ).toEqual([{path: "assets/logo.png", hunks: []}]);
+    // Complete coverage still needs the whole delta.
+    const partial = passResult("diff") as Record<string, unknown>;
+    partial.coverage = {
+      files: [...manifest.files, {path: "src/reverted.ts", hunks: ["-3,1 +3,1"]}],
+      instructionFiles: ["AGENTS.md"],
+      callsites: [],
+    };
+    expect(() => parseReviewPass(partial, "diff", revertRound, [])).toThrow(
+      /outside the review manifest: src\/reverted\.ts/,
+    );
+  });
+
   test("requires exact file and hunk coverage for the selected pass", () => {
     const parsed = parseReviewPass(passResult("diff"), "diff", manifest, []);
     expect(parsed.coverage.files).toEqual(manifest.files);

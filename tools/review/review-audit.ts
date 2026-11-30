@@ -283,14 +283,18 @@ export function parseReviewPass(
   // reviewer that audited the wrong range or invented files.
   // A path that exists only in a fix delta (e.g. a remediation commit that exactly reverts
   // a file drops it from base..head) is coverable for the same reason: the reviewer was
-  // told to audit that range. When reported it needs the complete delta hunk set - an
-  // empty or partial list is not evidence of an audit.
+  // told to audit that range. Under complete coverage it needs the complete delta hunk
+  // set - an empty or partial list is not evidence of an audit. A pass that reports what
+  // it inspected names at least one of the delta's hunks, when it has any, and nothing
+  // outside them, as it may for any manifest file.
   const stray = coverageFiles.find((file) => {
     if (manifest.files.some((manifestFile) => manifestFile.path === file.path)) return false;
     if (matchesMetadataPath(file.path, manifest.metadataPaths ?? [])) return false;
     const delta = fixDeltaHunks.get(file.path);
     if (!delta) return true;
-    return file.hunks.length !== delta.size || file.hunks.some((hunk) => !delta.has(hunk));
+    if (file.hunks.some((hunk) => !delta.has(hunk))) return true;
+    // A delta without textual hunks (a binary or mode-only change) is covered by naming it.
+    return reportedOnly ? file.hunks.length === 0 && delta.size > 0 : file.hunks.length !== delta.size;
   });
   if (stray) {
     throw new Error(`coverage includes a file outside the review manifest: ${stray.path}`);

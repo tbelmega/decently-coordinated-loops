@@ -1232,10 +1232,12 @@ async function startReview(options: StartOptions): Promise<void> {
       // a round no persona covers fails closed. The legacy auditPasses path keeps
       // today's sequential engine untouched.
       let roundPersonas: ReviewPersonaConfig[] = [];
+      let scheduledPersonas: ReviewPersonaConfig[] = [];
       if (usingPersonas) {
-        roundPersonas = (options.personas ?? []).filter((persona) =>
+        scheduledPersonas = (options.personas ?? []).filter((persona) =>
           personaCovers(persona, pendingLogicalRound),
         );
+        roundPersonas = scheduledPersonas;
         if (auditKind === "base-delta" && obligations.length === 0) {
           roundPersonas = roundPersonas.filter((persona) => persona.name !== "diff");
         }
@@ -1301,30 +1303,28 @@ async function startReview(options: StartOptions): Promise<void> {
       }
       const scopedRange = widenedScope ? undefined : scopedEligible;
       // A confirmation round that is not scoped (full, or widened back to full) proves the
-      // full range with the personas built to cover it, the round-1 ones; the confirmation
-      // persona classifies the obligations and audits the fix delta, as on a scoped round,
-      // reporting coverage of what it inspected. Asked to cover a large full range itself,
-      // it reported only the files it read and failed every attempt. The fix delta is
-      // whatever was committed since this epoch's last reviewed HEAD, obligation or not (a
-      // rejection may be followed by a test backing it); a base-delta round's HEAD delta is
-      // upstream code, not a fix. Without a fix delta (a same-HEAD rejection, a base-delta
-      // round) confirmation reads the full range, still reporting what it inspected.
-      // The personas of this round stay; the round-1 ones join them, minus the diff pass a
-      // base-delta round without obligations leaves out. Without any persona but
-      // confirmation, or in an epoch's first round, confirmation keeps the full range and
-      // its complete coverage itself.
+      // full range with the personas built to cover it, the round-1 ones, each covering
+      // every hunk; the confirmation persona classifies the obligations beside them and
+      // reports coverage of what it inspected. Asked to cover a large full range itself,
+      // it reported only the files it read and failed every attempt. It reads the same
+      // manifest as the full-range personas; only a widened round, whose fix delta the
+      // scoped-eligibility check already established, narrows it to that delta.
+      // The personas of this round stay; the round-1 ones join them. A base-delta round
+      // without obligations leaves the diff pass out, unless it is the only persona that
+      // can cover the full range. Without any persona but confirmation, or in an epoch's
+      // first round, confirmation keeps the full range and its complete coverage itself.
+      // Invariants and the design decision: docs/review-confirmation-round-invariants.md.
       const previousLiveHeadSha = liveRounds(ledger).at(-1)?.headSha;
-      const fixDeltaRange = auditKind !== "base-delta" && previousLiveHeadSha && previousLiveHeadSha !== headSha
-        ? {baseSha: previousLiveHeadSha, headSha}
-        : undefined;
-      const fullRangePersonas = [
+      const companionCandidates = [
         ...new Set([
-          ...roundPersonas,
+          ...scheduledPersonas,
           ...(options.personas ?? []).filter((persona) => personaCovers(persona, 1)),
         ]),
-      ]
-        .filter((persona) => persona.name !== "confirmation")
-        .filter((persona) => !(auditKind === "base-delta" && obligations.length === 0 && persona.name === "diff"));
+      ].filter((persona) => persona.name !== "confirmation");
+      const withoutDiff = companionCandidates.filter(
+        (persona) => !(auditKind === "base-delta" && obligations.length === 0 && persona.name === "diff"),
+      );
+      const fullRangePersonas = withoutDiff.length > 0 ? withoutDiff : companionCandidates;
       const splitPersonas =
         !scopedRange && previousLiveHeadSha && confirmationPersona && fullRangePersonas.length > 0
           ? [confirmationPersona, ...fullRangePersonas]
@@ -1464,16 +1464,16 @@ async function startReview(options: StartOptions): Promise<void> {
             context.rewrites,
           )
         : manifest;
-      const fixDeltaManifest = splitPersonas && fixDeltaRange
+      const fixDeltaManifest = splitPersonas && widenedScope && scopedEligible
         ? createManifest(
             repository,
-            fixDeltaRange.baseSha,
+            scopedEligible.baseSha,
             headSha,
             options.metadataPaths,
             context.references,
             currentPatchIds,
-            undefined,
-            fixDeltaRange,
+            baseDeltaRange,
+            scopedEligible,
             context.rewrites,
           )
         : undefined;
@@ -1586,7 +1586,7 @@ async function startReview(options: StartOptions): Promise<void> {
         const settled = await Promise.allSettled(
           plannedPasses.map((planned) =>
             // Where the full-range personas prove every hunk, the confirmation persona
-            // reports what it inspected of the fix delta.
+            // reports what it inspected.
             planned.pass === "confirmation" && splitPersonas
               ? runPlannedPass(planned, fixDeltaManifest ?? reviewedManifest, planned.pass === obligationPass, "reported")
               : runPlannedPass(planned, reviewedManifest, planned.pass === obligationPass),

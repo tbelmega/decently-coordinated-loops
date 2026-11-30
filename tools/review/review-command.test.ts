@@ -3044,7 +3044,7 @@ describe("cli-review persona engine (C2/C3)", () => {
     const coveredPaths = (round: any, pass: string): string[] =>
       round.audit.passes.find((entry: any) => entry.pass === pass).coverage.files.map((file: any) => file.path).sort();
 
-    test("round 2 runs the round-1 personas over the full range and confirmation on its own model over the fix delta", () => {
+    test("round 2 runs the round-1 personas and confirmation on its own model over the full range", () => {
       const { repository, dataRepo } = confirmationSetup();
       expect(runStart(repository, dataRepo, "persona-item", "master").status).toBe(0);
       const round = readItemLedger(repository, "persona-item").rounds[1];
@@ -3056,28 +3056,10 @@ describe("cli-review persona engine (C2/C3)", () => {
       expect(confirmation.effort).toBe("medium");
       expect(coveredPaths(round, "diff")).toEqual(["change.txt", "fix.txt"]);
       expect(coveredPaths(round, "adversarial")).toEqual(["change.txt", "fix.txt"]);
-      expect(coveredPaths(round, "confirmation")).toEqual(["fix.txt"]);
+      expect(coveredPaths(round, "confirmation")).toEqual(["change.txt", "fix.txt"]);
     });
 
-    test("a fix inside a file the item already changed gives confirmation only the fix hunks", () => {
-      const { repository, dataRepo } = confirmationSetup();
-      writeFileSync(`${repository}/change.txt`, "review me\nsecond line of the fix\n");
-      git(repository, ["add", "change.txt"]);
-      git(repository, ["commit", "-q", "-m", "Fix inside the changed file"]);
-      expect(runStart(repository, dataRepo, "persona-item", "master").status).toBe(0);
-      const round = readItemLedger(repository, "persona-item").rounds[1];
-      const hunksOf = (pass: string, path: string): string[] =>
-        round.audit.passes
-          .find((entry: any) => entry.pass === pass)
-          .coverage.files.find((file: any) => file.path === path).hunks;
-      const manifestHunks = round.audit.manifest.files.find((file: any) => file.path === "change.txt").hunks;
-      expect(hunksOf("diff", "change.txt")).toEqual(manifestHunks);
-      // The fix appended line 2; the item's own change to line 1 stays with the full-range passes.
-      expect(hunksOf("confirmation", "change.txt").map((hunk: string) => hunk.replace(/^@@ | @@.*$/g, ""))).toEqual(["-1,0 +2,1"]);
-      expect(hunksOf("confirmation", "change.txt")).not.toEqual(manifestHunks);
-    });
-
-    test("accepts confirmation coverage of only the fix-delta files it inspected", () => {
+    test("accepts confirmation coverage of only the files it inspected", () => {
       const { repository, dataRepo } = confirmationSetup();
       writeFileSync(`${repository}/second-fix.txt`, "more of the fix\n");
       git(repository, ["add", "second-fix.txt"]);
@@ -3086,7 +3068,7 @@ describe("cli-review persona engine (C2/C3)", () => {
         runStart(repository, dataRepo, "persona-item", "master", {FAKE_SKIP_FILE: "1", FAKE_SKIP_FILE_PASS: "confirmation"}).status,
       ).toBe(0);
       const round = readItemLedger(repository, "persona-item").rounds[1];
-      expect(coveredPaths(round, "confirmation")).toEqual(["fix.txt"]);
+      expect(coveredPaths(round, "confirmation")).toEqual(["change.txt", "fix.txt"]);
       expect(coveredPaths(round, "diff")).toEqual(["change.txt", "fix.txt", "second-fix.txt"]);
     });
 
@@ -3115,7 +3097,7 @@ describe("cli-review persona engine (C2/C3)", () => {
       const round = readItemLedger(repository, "persona-item").rounds[1];
       expect(round.audit.passes.map((pass: any) => pass.pass).sort()).toEqual(["adversarial", "confirmation", "diff"]);
       expect(coveredPaths(round, "diff")).toEqual(["change.txt", "fix.txt"]);
-      expect(coveredPaths(round, "confirmation")).toEqual(["fix.txt"]);
+      expect(coveredPaths(round, "confirmation")).toEqual(["change.txt", "fix.txt"]);
     });
 
     test("splits a same-HEAD round after a rejection, confirmation reading the full range", () => {
@@ -3174,6 +3156,66 @@ describe("cli-review persona engine (C2/C3)", () => {
       expect(round.audit.obligations).toEqual([
         {findingId: "E1-R1-F1", status: "documented", evidence: "verified", type: "documentation"},
       ]);
+    });
+
+    function rebaseOntoNewBase(repository: string): void {
+      const branch = git(repository, ["branch", "--show-current"]);
+      git(repository, ["switch", "-q", "master"]);
+      writeFileSync(`${repository}/base-two.txt`, "new base\n");
+      git(repository, ["add", "base-two.txt"]);
+      git(repository, ["commit", "-q", "-m", "Advance base"]);
+      git(repository, ["switch", "-q", branch]);
+      git(repository, ["rebase", "-q", "master"]);
+    }
+
+    test("keeps the diff pass as the full-range companion when it is the only round-1 persona", () => {
+      // A base-delta round without obligations otherwise leaves diff out, which would
+      // leave confirmation alone over the full range.
+      const { repository } = createReviewRepository();
+      const dataRepo = createPersonaDataRepo({
+        personas: [
+          {name: "diff", fromRound: 1, model: "sol-model"},
+          {name: "confirmation", fromRound: 2, model: "terra-model"},
+        ],
+      });
+      expect(
+        runStart(repository, dataRepo, "persona-item", "master", {FAKE_FINDINGS_JSON: finding("P1")}).status,
+      ).toBe(0);
+      expect(
+        runDisposition(repository, "persona-item", "E1-R1-F1", "rejected", "not a defect", ["--data-repo", dataRepo]).status,
+      ).toBe(0);
+      rebaseOntoNewBase(repository);
+      const result = runStart(repository, dataRepo, "persona-item", "master", {FAKE_SKIP_FILE: "1", FAKE_SKIP_FILE_PASS: "confirmation"});
+      expect(result.stderr).not.toContain("coverage is incomplete");
+      expect(result.status).toBe(0);
+      const round = readItemLedger(repository, "persona-item").rounds.at(-1);
+      expect(round.audit.kind).toBe("base-delta");
+      expect(round.audit.passes.map((pass: any) => pass.pass).sort()).toEqual(["confirmation", "diff"]);
+      expect(coveredPaths(round, "diff")).toContain("base-two.txt");
+    });
+
+    test("keeps a diff persona scheduled from round 2 as the full-range companion", () => {
+      const { repository } = createReviewRepository();
+      const dataRepo = createPersonaDataRepo({
+        personas: [
+          {name: "confirmation", fromRound: 1, model: "terra-model"},
+          {name: "diff", fromRound: 2, model: "sol-model"},
+        ],
+      });
+      expect(
+        runStart(repository, dataRepo, "persona-item", "master", {FAKE_FINDINGS_JSON: finding("P1")}).status,
+      ).toBe(0);
+      expect(
+        runDisposition(repository, "persona-item", "E1-R1-F1", "rejected", "not a defect", ["--data-repo", dataRepo]).status,
+      ).toBe(0);
+      rebaseOntoNewBase(repository);
+      const result = runStart(repository, dataRepo, "persona-item", "master", {FAKE_SKIP_FILE: "1", FAKE_SKIP_FILE_PASS: "confirmation"});
+      expect(result.stderr).not.toContain("coverage is incomplete");
+      expect(result.status).toBe(0);
+      const round = readItemLedger(repository, "persona-item").rounds.at(-1);
+      expect(round.audit.kind).toBe("base-delta");
+      expect(round.audit.passes.map((pass: any) => pass.pass).sort()).toEqual(["confirmation", "diff"]);
+      expect(coveredPaths(round, "diff")).toContain("base-two.txt");
     });
 
     test("keeps a fresh epoch's first round on complete coverage after a changed-series rebase", () => {

@@ -102,11 +102,13 @@ invent your own.
 With legacy `auditPasses`, every configured pass reruns over it. Under personas, every
 full confirmation round after an epoch's first runs the round-1 personas over the whole
 range (and any base delta), each required to cover every hunk, beside the confirmation
-persona, which reports coverage of what it inspected. Confirmation reads the fix delta,
-anything committed since the epoch's last reviewed HEAD; without one (a same-HEAD
-rejection, or a base-delta round after a patch-equivalent rebase) it reads the whole
-range. With no persona but confirmation, confirmation covers the whole range completely
-itself. A scoped-eligible round widened back to full (below) runs the same way.
+persona, which reads the same range and reports coverage of what it inspected. The
+full-range set is the personas scheduled for the round plus the round-1 ones; a
+base-delta round without obligations leaves the diff persona out of it unless no other
+persona remains.
+With no persona but confirmation, confirmation covers the whole range completely itself.
+A scoped-eligible round widened back to full (below) runs the same way, except that
+confirmation, beside the full-range set, reads only the fix delta.
 `"scoped"` applies only when the previous round has every finding decided, only
 remediation obligations remain, and there is a fix delta; the CLI then runs only the
 obligation-classifying pass on that delta, skipping integration and adversarial passes,
