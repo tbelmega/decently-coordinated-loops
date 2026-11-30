@@ -23,14 +23,18 @@ project's `PROJECTS.md` entry differs, they win.
   work-stream may also skip the slot and stay in the checkout where the session started,
   even on the integration branch, when all of these hold:
   - the owner, attended and in this session, asked for the change to be made there;
-  - it changes no application code, infrastructure, shared package or generated runtime
-    output: documentation, agent instructions and settings qualify by that effect, not
-    by file type, and a project's `PROJECTS.md` entry may name paths that never qualify;
+  - it changes no code of any kind (application, tests, tooling, infrastructure, shared
+    packages) and no generated runtime output: documentation, agent instructions and
+    settings qualify by that effect, not by file type, and a project's `PROJECTS.md` entry
+    may name paths that never qualify;
   - the integration branch has a remote, so the change can wait locally for review.
 
-  It stays a work-stream with its board item, quality gate and review. Commit it, but push
-  the integration branch only after its review has passed or the owner waived it. Unattended
-  work never uses this exception.
+  It stays a work-stream with its board item, quality gate and review. Commit it, but make
+  no push from any branch that would publish its commits until its review has passed or the
+  owner waived it. Then push only commits that a passed review or the owner's waiver covers:
+  when other sessions' unreviewed commits share the branch, push the exact reviewed commit
+  (`git push origin <reviewed-sha>:<integration-branch>`, a fast-forward) or wait for their
+  review. Unattended work never uses this exception.
 
 ## Choosing a slot
 
