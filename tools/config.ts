@@ -31,6 +31,42 @@ export interface ProjectConfig {
    * merged over it field by field (see `resolveReviewConfig`). Omit to use the global
    * policy unchanged. */
   review?: ReviewConfig;
+  /** Per-project limit for agent instruction files (`agents-length.ts`). Omit to use the
+   * global `agentsDoc` block. */
+  agentsDoc?: AgentsDocConfig;
+}
+
+/** Size limit for agent instruction files (`AGENTS.md`, `CLAUDE.md`). */
+export interface AgentsDocConfig {
+  maxLines?: number;
+}
+
+/** The limit when neither the project nor the global block sets one. */
+export const DEFAULT_AGENTS_DOC_MAX_LINES = 300;
+
+/** Thrown rather than defaulted: a typo that silently fell back to the default would look
+ * exactly like a limit that was honored. */
+function validateAgentsDoc(value: unknown, label: string): AgentsDocConfig | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new Error(`${label} must be an object`);
+  }
+  const unknownKey = Object.keys(value).find((key) => key !== "maxLines");
+  if (unknownKey !== undefined) throw new Error(`${label}.${unknownKey} is not allowed`);
+  const maxLines = (value as { maxLines?: unknown }).maxLines;
+  if (maxLines !== undefined && !(typeof maxLines === "number" && Number.isInteger(maxLines) && maxLines > 0)) {
+    throw new Error(`${label}.maxLines must be a positive integer`);
+  }
+  return value as AgentsDocConfig;
+}
+
+/** The instruction-file line limit for `project`: its own `agentsDoc.maxLines`, else the
+ * global one, else `DEFAULT_AGENTS_DOC_MAX_LINES`. Own-property lookup, as elsewhere. */
+export function resolveAgentsDocLimit(config: LoopsConfig, project: string): number {
+  const entry = Object.prototype.hasOwnProperty.call(config.projects, project)
+    ? config.projects[project]
+    : undefined;
+  return entry?.agentsDoc?.maxLines ?? config.agentsDoc?.maxLines ?? DEFAULT_AGENTS_DOC_MAX_LINES;
 }
 
 export const reviewAuditPasses = ["diff", "integration", "adversarial"] as const;
@@ -265,6 +301,7 @@ function validateProjects(
       throw new Error(`projects.${name}.lifecycle must be one of ${projectLifecycles.join(", ")}`);
     }
     if (project?.review !== undefined) validateReviewConfig(project.review, `projects.${name}.review`);
+    validateAgentsDoc(project?.agentsDoc, `projects.${name}.agentsDoc`);
   }
   return projects;
 }
@@ -371,6 +408,8 @@ export interface LoopsConfig {
    * other tool loads the rest of the configuration, so a dispatch section written for
    * another DCL version never stops sync or check on a host. */
   dispatchError?: string;
+  /** Global limit for agent instruction files; see `resolveAgentsDocLimit`. */
+  agentsDoc?: AgentsDocConfig;
 }
 
 function defaults(): LoopsConfig {
@@ -681,6 +720,8 @@ export function loadConfig(root: string): LoopsConfig {
     projects: validateProjects(raw.projects ?? base.projects, trackers),
     review: validateReviewConfig(raw.review ?? base.review),
   };
+  const agentsDoc = validateAgentsDoc((raw as { agentsDoc?: unknown }).agentsDoc, "agentsDoc");
+  if (agentsDoc !== undefined) config.agentsDoc = agentsDoc;
   if (rawDispatch !== undefined) {
     const repos = Object.values(config.projects).flatMap((project) => (project?.repo ? [project.repo] : []));
     try {
