@@ -1,9 +1,9 @@
 // Cover for the instruction-file length check: real scratch git repositories with bare
 // origins, because what the check promises is about git state (the remote-tracking ref,
 // tree modes, a failed fetch), not about strings.
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { countLines, escapeField, rawRegistryProblem, isLiteralBranchName, isPointerOnly, measureProjects, exitCode, formatRow, scanConfigProblems } from "./agents-length.ts";
@@ -14,6 +14,10 @@ import { TEST_IDENTITIES } from "./test-identities.ts";
 const { calendar, coordination, integration, household } = TEST_IDENTITIES.projects;
 const DCL_HOME = resolve(import.meta.dirname, "..");
 const CLI = join(DCL_HOME, "tools", "cli-agents-length.ts");
+
+// Every case spawns several real git processes; under a loaded machine the default 5 s
+// per-test budget is too tight for that, not for the behavior under test.
+setDefaultTimeout(60_000);
 
 const created: string[] = [];
 afterEach(() => {
@@ -124,13 +128,22 @@ describe("loadConfig agentsDoc validation", () => {
     expect(cfg.agentsDoc?.maxLines).toBe(300);
     expect(cfg.projects[calendar]?.agentsDoc?.maxLines).toBe(40);
   });
-  test("refuses a bad limit by name instead of falling back to the default", () => {
-    expect(() => load({ agentsDoc: { maxLines: 0 } })).toThrow("agentsDoc.maxLines must be a positive integer");
-    expect(() => load({ agentsDoc: { maxLines: "300" } })).toThrow("agentsDoc.maxLines");
-    expect(() => load({ agentsDoc: { maxLine: 300 } })).toThrow("agentsDoc.maxLine is not allowed");
-    expect(() => load({ projects: { [calendar]: { agentsDoc: { maxLines: 1.5 } } } })).toThrow(
-      `projects.${calendar}.agentsDoc.maxLines must be a positive integer`,
-    );
+  test("names a bad limit in agentsDocError instead of throwing, so other commands keep working", () => {
+    const cases: [unknown, string][] = [
+      [{ agentsDoc: { maxLines: 0 } }, "agentsDoc.maxLines must be a positive integer"],
+      [{ agentsDoc: { maxLines: "300" } }, "agentsDoc.maxLines must be a positive integer"],
+      [{ agentsDoc: { maxLine: 300 } }, "agentsDoc.maxLine is not allowed"],
+      [
+        { projects: { [calendar]: { agentsDoc: { maxLines: 1.5 } } } },
+        `projects.${calendar}.agentsDoc.maxLines must be a positive integer`,
+      ],
+    ];
+    for (const [json, message] of cases) {
+      const cfg = load(json);
+      expect(cfg.agentsDocError).toBe(message);
+      expect(cfg.agentsDoc).toBeUndefined();
+    }
+    expect(load({ agentsDoc: { maxLines: 300 } }).agentsDocError).toBeUndefined();
   });
 });
 
@@ -266,6 +279,55 @@ describe("scan safety", () => {
       `${calendar}\t-\t-\t-\tunchecked\tcannot resolve AGENTS.md`,
       `${coordination}\t-\t-\t-\tunchecked\tcannot resolve CLAUDE.md`,
     ]);
+  });
+
+  test("a symlink through a symlinked directory resolves", () => {
+    const base = scratch();
+    project(base, calendar, {
+      "real/guide.md": lines(350),
+      "shared": { symlink: "real" },
+      "AGENTS.md": { symlink: "shared/guide.md" },
+    });
+    const results = measureProjects(config({ [calendar]: { repo: join(base, calendar) } }), { home: base });
+    expect(results.map(formatRow)).toEqual([`${calendar}\tAGENTS.md\t350\t300\tover`]);
+  });
+
+  test("one unresolvable file keeps the project's other rows, and both bits are set", () => {
+    const base = scratch();
+    project(base, calendar, { "AGENTS.md": lines(301), "sub/CLAUDE.md": { symlink: "missing.md" } });
+    const results = measureProjects(config({ [calendar]: { repo: join(base, calendar) } }), { home: base });
+    expect(results.map(formatRow)).toEqual([
+      `${calendar}\tAGENTS.md\t301\t300\tover`,
+      `${calendar}\t-\t-\t-\tunchecked\tcannot resolve sub/CLAUDE.md`,
+    ]);
+    expect(exitCode(results)).toBe(3);
+  });
+
+  test("the fetch prunes nothing, keeps FETCH_HEAD, and ignores configured ref mappings", () => {
+    const base = scratch();
+    const clone = project(base, calendar, { "AGENTS.md": lines(5) });
+    sh(clone, ["tag", "local-only"]);
+    sh(clone, ["config", "fetch.prune", "true"]);
+    sh(clone, ["config", "fetch.pruneTags", "true"]);
+    sh(clone, ["config", "--add", "remote.origin.fetch", "+refs/heads/master:refs/heads/mirror"]);
+    sh(clone, ["branch", "mirror", "HEAD"]);
+    sh(clone, ["update-ref", "refs/remotes/origin/gone", "HEAD"]);
+    writeFileSync(join(clone, ".git", "FETCH_HEAD"), "sentinel\n");
+    const other = join(base, "other");
+    sh(base, ["clone", "--quiet", join(base, `${calendar}.git`), other]);
+    sh(other, ["config", "user.name", "Test"]);
+    sh(other, ["config", "user.email", "test@example.invalid"]);
+    writeFileSync(join(other, "AGENTS.md"), lines(6));
+    sh(other, ["commit", "--quiet", "-am", "Grow"]);
+    sh(other, ["push", "--quiet", "origin", "HEAD:master"]);
+    const mirrorBefore = sh(clone, ["rev-parse", "mirror"]);
+
+    const results = measureProjects(config({ [calendar]: { repo: clone } }), { home: base });
+    expect(results.map(formatRow)).toEqual([`${calendar}\tAGENTS.md\t6\t300\tok`]);
+    expect(sh(clone, ["tag", "--list", "local-only"])).toBe("local-only");
+    expect(sh(clone, ["for-each-ref", "refs/remotes/origin/gone", "--format=%(refname)"])).toBe("refs/remotes/origin/gone");
+    expect(sh(clone, ["rev-parse", "mirror"])).toBe(mirrorBefore);
+    expect(readFileSync(join(clone, ".git", "FETCH_HEAD"), "utf8")).toBe("sentinel\n");
   });
 
   test("a directory inside another checkout is not mistaken for that checkout", () => {

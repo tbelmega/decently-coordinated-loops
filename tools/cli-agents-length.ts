@@ -37,6 +37,10 @@ try {
   console.error(`invalid loops.json: ${(error as Error).message}`);
   process.exit(4);
 }
+if (config.agentsDocError !== undefined) {
+  console.error(`invalid loops.json: ${config.agentsDocError}`);
+  process.exit(4);
+}
 const problems = scanConfigProblems(config);
 if (problems.length > 0) {
   for (const problem of problems) console.error(`invalid loops.json: ${problem}`);

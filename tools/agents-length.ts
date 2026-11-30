@@ -9,7 +9,7 @@
 // 2. Every committed path named `AGENTS.md` or `CLAUDE.md` yields a row, except exactly two
 //    aliases of `AGENTS.md`: a `CLAUDE.md` symlink that resolves to an `AGENTS.md`, and a
 //    pointer-only `CLAUDE.md` (`isPointerOnly`). Any other symlink is resolved inside the
-//    fetched tree and measured under its own path.
+//    fetched tree (through symlinked directories too) and measured under its own path.
 // 3. Whatever cannot be read or resolved makes the project `unchecked` with a reason, never
 //    silently within the limit and never a row for some other repository: the configured
 //    path must itself be the checkout (or bare repository) root.
@@ -17,7 +17,10 @@
 // 5. Rows are one TSV line each: path and reason fields are escaped, so a committed path
 //    containing a tab or newline cannot shift columns or forge a record.
 // 6. Side effects are limited to the one remote-tracking ref each fetch updates: no tags,
-//    no submodule recursion, no prompts.
+//    no pruning (of branches or tags, whatever the clone's config says), no FETCH_HEAD, no
+//    configured ref mapping, no submodule recursion, no automatic maintenance, no prompts.
+// 7. One file that cannot be resolved or read never hides the project's other rows: it adds
+//    an `unchecked` row of its own beside them.
 import { spawnSync } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
 import { posix } from "node:path";
@@ -180,7 +183,17 @@ function measureProject(config: LoopsConfig, project: string, options: MeasureOp
   const ref = `refs/remotes/origin/${branch}`;
   const fetch = git(
     repo,
-    ["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "origin", `+refs/heads/${branch}:${ref}`],
+    [
+      "-c", "fetch.prune=false",
+      "-c", "fetch.pruneTags=false",
+      "-c", "remote.origin.prune=false",
+      "-c", "remote.origin.pruneTags=false",
+      "-c", "maintenance.auto=false",
+      "-c", "gc.auto=0",
+      "fetch", "--quiet", "--no-tags", "--no-prune", "--no-write-fetch-head", "--refmap=",
+      "--no-recurse-submodules", "--no-auto-maintenance", "--no-auto-gc",
+      "origin", `+refs/heads/${branch}:${ref}`,
+    ],
     timeoutMs,
   );
   if (!fetch.ok) {
@@ -195,22 +208,38 @@ function measureProject(config: LoopsConfig, project: string, options: MeasureOp
     return blob.ok ? blob.stdout : undefined;
   };
 
-  /** Follows symlinks inside the tree to a regular blob, returning every entry on the way
-   * (the start first, the regular blob last); undefined when it leaves the tree, dangles,
-   * or loops. */
-  const resolve = (start: TreeEntry): TreeEntry[] | undefined => {
-    const chain = [start];
-    let current = start;
-    for (let hop = 0; hop <= MAX_SYMLINK_HOPS; hop += 1) {
-      if (current.mode !== "120000") return current.type === "blob" ? chain : undefined;
-      const target = read(current.sha);
+  /** Resolves `path` inside the tree to a regular blob, following symlinks in the last
+   * component and in any directory component. Returns every path visited (the start first,
+   * the blob last); undefined when a link leaves the tree, dangles, or loops. */
+  const resolve = (start: string): { paths: string[]; blob: TreeEntry } | undefined => {
+    const paths = [start];
+    let path = start;
+    const follow = (link: TreeEntry, rest: string[]): string | undefined => {
+      const target = read(link.sha);
       if (target === undefined || target.startsWith("/")) return undefined;
-      const joined = posix.normalize(posix.join(posix.dirname(current.path), target));
-      if (joined === ".." || joined.startsWith("../")) return undefined;
-      const next = entries.get(joined);
-      if (!next) return undefined;
-      chain.push(next);
-      current = next;
+      const joined = posix.normalize(posix.join(posix.dirname(link.path), target, ...rest));
+      return joined === ".." || joined.startsWith("../") ? undefined : joined;
+    };
+    for (let hop = 0; hop <= MAX_SYMLINK_HOPS; hop += 1) {
+      const parts = path.split("/");
+      let redirected: string | undefined;
+      for (let i = 1; i < parts.length; i += 1) {
+        const prefix = entries.get(parts.slice(0, i).join("/"));
+        if (prefix?.mode === "120000") {
+          redirected = follow(prefix, parts.slice(i));
+          if (redirected === undefined) return undefined;
+          break;
+        }
+      }
+      if (redirected === undefined) {
+        const entry = entries.get(path);
+        if (!entry || entry.type !== "blob") return undefined;
+        if (entry.mode !== "120000") return { paths, blob: entry };
+        redirected = follow(entry, []);
+        if (redirected === undefined) return undefined;
+      }
+      path = redirected;
+      paths.push(path);
     }
     return undefined;
   };
@@ -220,19 +249,26 @@ function measureProject(config: LoopsConfig, project: string, options: MeasureOp
     .filter((item) => item.type === "blob" && (INSTRUCTION_FILE_NAMES as readonly string[]).includes(posix.basename(item.path)))
     .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
   const results: AgentsDocResult[] = [];
+  const failures: AgentsDocResult[] = [];
   for (const item of instructionPaths) {
     const isClaude = posix.basename(item.path) === "CLAUDE.md";
-    const chain = resolve(item);
-    if (!chain) return unchecked(`cannot resolve ${item.path}`);
+    const resolved = resolve(item.path);
+    if (!resolved) {
+      failures.push({ kind: "unchecked", project, reason: `cannot resolve ${item.path}` });
+      continue;
+    }
     // An alias: the link reaches an AGENTS.md, which gets its own row where it is committed.
-    if (isClaude && chain.slice(1).some((hop) => posix.basename(hop.path) === "AGENTS.md")) continue;
-    const text = read(chain[chain.length - 1]!.sha);
-    if (text === undefined) return unchecked(`cannot read ${item.path}`);
+    if (isClaude && resolved.paths.slice(1).some((hop) => posix.basename(hop) === "AGENTS.md")) continue;
+    const text = read(resolved.blob.sha);
+    if (text === undefined) {
+      failures.push({ kind: "unchecked", project, reason: `cannot read ${item.path}` });
+      continue;
+    }
     if (isClaude && isPointerOnly(text)) continue;
     const lines = countLines(text);
     results.push({ kind: "file", project, path: item.path, lines, limit, over: lines > limit });
   }
-  return results;
+  return [...results, ...failures];
 }
 
 /** Every registered project's instruction files, in `loops.json` order. Call only after

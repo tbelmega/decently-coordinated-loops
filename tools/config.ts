@@ -301,7 +301,6 @@ function validateProjects(
       throw new Error(`projects.${name}.lifecycle must be one of ${projectLifecycles.join(", ")}`);
     }
     if (project?.review !== undefined) validateReviewConfig(project.review, `projects.${name}.review`);
-    validateAgentsDoc(project?.agentsDoc, `projects.${name}.agentsDoc`);
   }
   return projects;
 }
@@ -410,6 +409,10 @@ export interface LoopsConfig {
   dispatchError?: string;
   /** Global limit for agent instruction files; see `resolveAgentsDocLimit`. */
   agentsDoc?: AgentsDocConfig;
+  /** Why an `agentsDoc` block (global or per project) was refused. Only `agents-length`
+   * fails on it, as only the dispatch program fails on `dispatchError`: a typo in the
+   * report's limit must not stop sync or check. A refused block is not applied. */
+  agentsDocError?: string;
 }
 
 function defaults(): LoopsConfig {
@@ -720,8 +723,16 @@ export function loadConfig(root: string): LoopsConfig {
     projects: validateProjects(raw.projects ?? base.projects, trackers),
     review: validateReviewConfig(raw.review ?? base.review),
   };
-  const agentsDoc = validateAgentsDoc((raw as { agentsDoc?: unknown }).agentsDoc, "agentsDoc");
-  if (agentsDoc !== undefined) config.agentsDoc = agentsDoc;
+  try {
+    const agentsDoc = validateAgentsDoc((raw as { agentsDoc?: unknown }).agentsDoc, "agentsDoc");
+    if (agentsDoc !== undefined) config.agentsDoc = agentsDoc;
+    for (const [name, project] of Object.entries(config.projects)) {
+      validateAgentsDoc(project?.agentsDoc, `projects.${name}.agentsDoc`);
+    }
+  } catch (error) {
+    config.agentsDocError = (error as Error).message;
+    delete config.agentsDoc;
+  }
   if (rawDispatch !== undefined) {
     const repos = Object.values(config.projects).flatMap((project) => (project?.repo ? [project.repo] : []));
     try {
