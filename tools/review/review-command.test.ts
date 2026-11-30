@@ -2764,19 +2764,26 @@ describe("cli-review conditional reviewer routing", () => {
 
     const matching = runTwoRounds("persona-alternative", ["--implementer-model", "gpt-6.1-sol"]);
     const invocations = readFileSync(matching.argsLog, "utf8").trim().split("\n").map((line) => JSON.parse(line));
-    expect(invocations).toHaveLength(3);
-    // Round 1's personas run concurrently, so their log entries can arrive in either order;
-    // round 2 starts only after round 1 settles, so its entry is always last.
+    expect(invocations).toHaveLength(5);
+    // A round's personas run concurrently, so their log entries can arrive in either order;
+    // round 2 starts only after round 1 settles, so its entries are always last. Round 2
+    // runs the round-1 personas over the full range beside confirmation.
     const byPass = (left: {pass: string}, right: {pass: string}) => left.pass.localeCompare(right.pass);
     expect(invocations.slice(0, 2).sort(byPass)).toEqual([
       {pass: "adversarial", model: "opus-model", effort: "medium"},
       {pass: "diff", model: "opus-model", effort: "medium"},
     ]);
-    expect(invocations[2]).toEqual({pass: "confirmation", model: "sonnet-model", effort: "medium"});
+    expect(invocations.slice(2).sort(byPass)).toEqual([
+      {pass: "adversarial", model: "opus-model", effort: "medium"},
+      {pass: "confirmation", model: "sonnet-model", effort: "medium"},
+      {pass: "diff", model: "opus-model", effort: "medium"},
+    ]);
     const rounds = readItemLedger(matching.repository, "persona-alternative").rounds;
     expect(rounds[1].routing.selection).toEqual({kind: "alternative", index: 0, when: {model: "gpt-"}});
     expect(rounds[1].routing.finalPasses).toEqual([
       {pass: "confirmation", reviewer: "claude", model: "sonnet-model", effort: "medium"},
+      {pass: "diff", reviewer: "claude", model: "opus-model", effort: "medium"},
+      {pass: "adversarial", reviewer: "claude", model: "opus-model", effort: "medium"},
     ]);
 
     const nonMatching = createReviewRepository();
@@ -2798,11 +2805,15 @@ describe("cli-review conditional reviewer routing", () => {
     ]);
     expect(defaultRounds[1].routing.finalPasses).toEqual([
       {pass: "confirmation", reviewer: "codex", model: "terra-model", effort: "medium"},
+      {pass: "diff", reviewer: "codex", model: "sol-model", effort: "high"},
+      {pass: "adversarial", reviewer: "codex", model: "sol-model", effort: "high"},
     ]);
 
     const explicit = runTwoRounds("persona-explicit", ["--implementer-model", "gpt-6.1-sol"], ["--model", "flag-model"]);
     expect(readItemLedger(explicit.repository, "persona-explicit").rounds[1].routing.finalPasses).toEqual([
       {pass: "confirmation", reviewer: "claude", model: "flag-model", effort: "medium"},
+      {pass: "diff", reviewer: "claude", model: "flag-model", effort: "medium"},
+      {pass: "adversarial", reviewer: "claude", model: "flag-model", effort: "medium"},
     ]);
   });
 
@@ -2831,12 +2842,15 @@ describe("cli-review conditional reviewer routing", () => {
     expect(retry.stderr).toBe("");
     expect(retry.status).toBe(0);
     const ledger = readItemLedger(repository, "persona-retry");
-    expect(ledger.failures.at(-1).routing.finalPasses).toEqual([
+    // The round-1 personas run beside confirmation; the edited override must not reach
+    // the confirmation tuple the failed attempt saved.
+    const savedPasses = [
       {pass: "confirmation", reviewer: "codex", model: "sonnet-model", effort: "medium"},
-    ]);
-    expect(ledger.rounds[1].routing.finalPasses).toEqual([
-      {pass: "confirmation", reviewer: "codex", model: "sonnet-model", effort: "medium"},
-    ]);
+      {pass: "diff", reviewer: "codex", model: "opus-model", effort: "medium"},
+      {pass: "adversarial", reviewer: "codex", model: "opus-model", effort: "medium"},
+    ];
+    expect(ledger.failures.at(-1).routing.finalPasses).toEqual(savedPasses);
+    expect(ledger.rounds[1].routing.finalPasses).toEqual(savedPasses);
     expect(ledger.rounds[1].routing.retryOf).toBe("E1-R2-a");
   });
 
@@ -3104,9 +3118,28 @@ describe("cli-review persona engine (C2/C3)", () => {
       expect(coveredPaths(round, "confirmation")).toEqual(["fix.txt"]);
     });
 
-    test("keeps a patch-equivalent rebase round on confirmation alone", () => {
-      // After a rebase that replays an unchanged patch series, the HEAD delta is upstream
-      // code, not a fix; the base-delta round keeps its own composition.
+    test("splits a same-HEAD round after a rejection, confirmation reading the full range", () => {
+      const { repository } = createReviewRepository();
+      const dataRepo = createPersonaDataRepo();
+      writeFileSync(`${repository}/second.txt`, "more of the change\n");
+      git(repository, ["add", "second.txt"]);
+      git(repository, ["commit", "-q", "-m", "Extend the change"]);
+      expect(
+        runStart(repository, dataRepo, "persona-item", "master", {FAKE_FINDINGS_JSON: finding("P1")}).status,
+      ).toBe(0);
+      expect(
+        runDisposition(repository, "persona-item", "E1-R1-F1", "rejected", "not a defect", ["--data-repo", dataRepo]).status,
+      ).toBe(0);
+      expect(
+        runStart(repository, dataRepo, "persona-item", "master", {FAKE_SKIP_FILE: "1", FAKE_SKIP_FILE_PASS: "confirmation"}).status,
+      ).toBe(0);
+      const round = readItemLedger(repository, "persona-item").rounds[1];
+      expect(round.audit.passes.map((pass: any) => pass.pass).sort()).toEqual(["adversarial", "confirmation", "diff"]);
+      expect(coveredPaths(round, "diff")).toEqual(["change.txt", "second.txt"]);
+      expect(coveredPaths(round, "confirmation")).toEqual(["change.txt"]);
+    });
+
+    test("splits a patch-equivalent rebase round, keeping the base delta with the full-range passes", () => {
       const { repository } = createReviewRepository();
       const dataRepo = createPersonaDataRepo();
       mkdirSync(`${repository}/docs`, {recursive: true});
@@ -3131,10 +3164,50 @@ describe("cli-review persona engine (C2/C3)", () => {
       git(repository, ["commit", "-q", "-m", "Advance base"]);
       git(repository, ["switch", "-q", branch]);
       git(repository, ["rebase", "-q", "master"]);
-      expect(runStart(repository, dataRepo, "persona-item", "master").status).toBe(0);
+      expect(
+        runStart(repository, dataRepo, "persona-item", "master", {FAKE_SKIP_FILE: "1", FAKE_SKIP_FILE_PASS: "confirmation"}).status,
+      ).toBe(0);
       const round = readItemLedger(repository, "persona-item").rounds.at(-1);
       expect(round.audit.kind).toBe("base-delta");
-      expect(round.audit.passes.map((pass: any) => pass.pass)).toEqual(["confirmation"]);
+      expect(round.audit.passes.map((pass: any) => pass.pass).sort()).toEqual(["adversarial", "confirmation", "diff"]);
+      expect(coveredPaths(round, "diff")).toContain("base-two.txt");
+      expect(round.audit.obligations).toEqual([
+        {findingId: "E1-R1-F1", status: "documented", evidence: "verified", type: "documentation"},
+      ]);
+    });
+
+    test("keeps a fresh epoch's first round on complete coverage after a changed-series rebase", () => {
+      // Archived rounds of the superseded base are no baseline for a fix delta.
+      const { repository } = createReviewRepository();
+      const dataRepo = createPersonaDataRepo({
+        personas: [
+          {name: "diff", fromRound: 1, model: "sol-model"},
+          {name: "confirmation", fromRound: 1, model: "terra-model"},
+        ],
+      });
+      expect(
+        runStart(repository, dataRepo, "persona-item", "master", {FAKE_FINDINGS_JSON: finding("P1")}).status,
+      ).toBe(0);
+      expect(
+        runDisposition(repository, "persona-item", "E1-R1-F1", "accepted", "fix it", ["--data-repo", dataRepo]).status,
+      ).toBe(0);
+      writeFileSync(`${repository}/fix.txt`, "the fix\n");
+      git(repository, ["add", "fix.txt"]);
+      git(repository, ["commit", "-q", "-m", "Fix boundary"]);
+      const branch = git(repository, ["branch", "--show-current"]);
+      git(repository, ["switch", "-q", "master"]);
+      writeFileSync(`${repository}/base-two.txt`, "new base\n");
+      git(repository, ["add", "base-two.txt"]);
+      git(repository, ["commit", "-q", "-m", "Advance base"]);
+      git(repository, ["switch", "-q", branch]);
+      git(repository, ["rebase", "-q", "master"]);
+      const skipped = runStart(repository, dataRepo, "persona-item", "master", {FAKE_SKIP_FILE: "1", FAKE_SKIP_FILE_PASS: "confirmation"});
+      expect(skipped.status).toBe(1);
+      expect(skipped.stderr).toContain("confirmation pass failed: coverage is incomplete");
+      expect(runStart(repository, dataRepo, "persona-item", "master").status).toBe(0);
+      const ledger = readItemLedger(repository, "persona-item");
+      expect(ledger.supersessions).toHaveLength(1);
+      expect(coveredPaths(ledger.rounds.at(-1), "confirmation")).toEqual(["change.txt", "fix.txt"]);
     });
 
     test("with only a confirmation persona keeps it on the full range with complete coverage", () => {

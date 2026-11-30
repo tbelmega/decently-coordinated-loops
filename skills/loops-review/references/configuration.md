@@ -99,13 +99,14 @@ invent your own.
 ## Scoped confirmation
 
 `review.confirmation: "full"` keeps every confirmation round's review on the whole range.
-With legacy `auditPasses`, every configured pass reruns over it. Under personas, a full
-confirmation round with a fix delta (anything committed since the last reviewed HEAD)
-runs the round-1 personas over the whole range, each required to cover every hunk, and
-the confirmation persona on the fix delta, reporting coverage of what it inspected.
-Without a fix delta, in a base-delta round after a patch-equivalent rebase, or with no
-persona but confirmation, confirmation covers the whole range itself. A scoped-eligible
-round widened back to full (below) runs the same way.
+With legacy `auditPasses`, every configured pass reruns over it. Under personas, every
+full confirmation round after an epoch's first runs the round-1 personas over the whole
+range (and any base delta), each required to cover every hunk, beside the confirmation
+persona, which reports coverage of what it inspected. Confirmation reads the fix delta,
+anything committed since the epoch's last reviewed HEAD; without one (a same-HEAD
+rejection, or a base-delta round after a patch-equivalent rebase) it reads the whole
+range. With no persona but confirmation, confirmation covers the whole range completely
+itself. A scoped-eligible round widened back to full (below) runs the same way.
 `"scoped"` applies only when the previous round has every finding decided, only
 remediation obligations remain, and there is a fix delta; the CLI then runs only the
 obligation-classifying pass on that delta, skipping integration and adversarial passes,

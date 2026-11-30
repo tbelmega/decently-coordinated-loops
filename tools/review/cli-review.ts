@@ -1300,28 +1300,33 @@ async function startReview(options: StartOptions): Promise<void> {
           obligations.some((obligation) => obligation.priority === "P0");
       }
       const scopedRange = widenedScope ? undefined : scopedEligible;
-      // A confirmation round with a fix delta that is not scoped (full, or widened back to
-      // full) proves the full range with the personas built to cover it, the round-1 ones;
-      // the confirmation persona classifies the obligations and audits the fix delta, as on
-      // a scoped round. Asked to cover a large full range itself, it reported only the
-      // files it read and failed every attempt. The fix delta is whatever was committed
-      // since the last reviewed HEAD, obligation or not (a rejection may be followed by a
-      // test backing it). Without one the range is the one round 1 already proved, and in
-      // a base-delta round the HEAD delta is upstream code, so confirmation keeps those
-      // rounds alone.
-      const fixDeltaRange = auditKind !== "base-delta" && previousHeadSha && previousHeadSha !== headSha
-        ? {baseSha: previousHeadSha, headSha}
+      // A confirmation round that is not scoped (full, or widened back to full) proves the
+      // full range with the personas built to cover it, the round-1 ones; the confirmation
+      // persona classifies the obligations and audits the fix delta, as on a scoped round,
+      // reporting coverage of what it inspected. Asked to cover a large full range itself,
+      // it reported only the files it read and failed every attempt. The fix delta is
+      // whatever was committed since this epoch's last reviewed HEAD, obligation or not (a
+      // rejection may be followed by a test backing it); a base-delta round's HEAD delta is
+      // upstream code, not a fix. Without a fix delta (a same-HEAD rejection, a base-delta
+      // round) confirmation reads the full range, still reporting what it inspected.
+      // The personas of this round stay; the round-1 ones join them, minus the diff pass a
+      // base-delta round without obligations leaves out. Without any persona but
+      // confirmation, or in an epoch's first round, confirmation keeps the full range and
+      // its complete coverage itself.
+      const previousLiveHeadSha = liveRounds(ledger).at(-1)?.headSha;
+      const fixDeltaRange = auditKind !== "base-delta" && previousLiveHeadSha && previousLiveHeadSha !== headSha
+        ? {baseSha: previousLiveHeadSha, headSha}
         : undefined;
-      // The personas of this round stay; the round-1 ones join them. Without any
-      // persona but confirmation, confirmation keeps the full range itself.
       const fullRangePersonas = [
         ...new Set([
           ...roundPersonas,
           ...(options.personas ?? []).filter((persona) => personaCovers(persona, 1)),
         ]),
-      ].filter((persona) => persona.name !== "confirmation");
+      ]
+        .filter((persona) => persona.name !== "confirmation")
+        .filter((persona) => !(auditKind === "base-delta" && obligations.length === 0 && persona.name === "diff"));
       const splitPersonas =
-        !scopedRange && fixDeltaRange && confirmationPersona && fullRangePersonas.length > 0
+        !scopedRange && previousLiveHeadSha && confirmationPersona && fullRangePersonas.length > 0
           ? [confirmationPersona, ...fullRangePersonas]
           : undefined;
       const activePersonas = usingPersonas
@@ -1582,8 +1587,8 @@ async function startReview(options: StartOptions): Promise<void> {
           plannedPasses.map((planned) =>
             // Where the full-range personas prove every hunk, the confirmation persona
             // reports what it inspected of the fix delta.
-            planned.pass === "confirmation" && fixDeltaManifest
-              ? runPlannedPass(planned, fixDeltaManifest, planned.pass === obligationPass, "reported")
+            planned.pass === "confirmation" && splitPersonas
+              ? runPlannedPass(planned, fixDeltaManifest ?? reviewedManifest, planned.pass === obligationPass, "reported")
               : runPlannedPass(planned, reviewedManifest, planned.pass === obligationPass),
           ),
         );
