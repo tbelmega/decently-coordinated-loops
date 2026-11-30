@@ -6,7 +6,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { countLines, isPointerOnly, measureProjects, exitCode, formatRow } from "./agents-length.ts";
+import { countLines, escapeField, isLiteralBranchName, isPointerOnly, measureProjects, exitCode, formatRow, scanConfigProblems } from "./agents-length.ts";
 import { DEFAULT_AGENTS_DOC_MAX_LINES, loadConfig, resolveAgentsDocLimit, type LoopsConfig } from "./config.ts";
 import { sh } from "./test-git-fixture.ts";
 import { TEST_IDENTITIES } from "./test-identities.ts";
@@ -82,16 +82,19 @@ describe("countLines", () => {
 });
 
 describe("isPointerOnly", () => {
-  test("an @AGENTS.md import or a single line naming AGENTS.md is a pointer", () => {
+  test("@AGENTS.md imports and bare reference sentences are a pointer, at any length", () => {
     expect(isPointerOnly("@AGENTS.md\n")).toBe(true);
     expect(isPointerOnly("\n@./AGENTS.md\n\n")).toBe(true);
     expect(isPointerOnly("See AGENTS.md.\n")).toBe(true);
     expect(isPointerOnly("@AGENTS.md\n\nSee [AGENTS.md](AGENTS.md) for the agent guide to this repo.\n")).toBe(true);
+    expect(isPointerOnly("@AGENTS.md\nSee AGENTS.md.\nRead `AGENTS.md`.\nFollow AGENTS.md for everything.\n")).toBe(true);
   });
   test("real content is not a pointer, even when it mentions AGENTS.md", () => {
     expect(isPointerOnly("@AGENTS.md\n\n# Extra rules\nDo this.\n")).toBe(false);
     expect(isPointerOnly("# Rules\n")).toBe(false);
-    expect(isPointerOnly("Read AGENTS.md.\nAlso read AGENTS.md twice.\nAnd AGENTS.md again.\nAGENTS.md!\n")).toBe(false);
+    expect(isPointerOnly("@AGENTS.md\nBefore editing AGENTS.md, ask the owner.\n")).toBe(false);
+    expect(isPointerOnly("See AGENTS.md and never push to main.\n")).toBe(false);
+    expect(isPointerOnly("See AGENTS.md; also run the tests.\n")).toBe(false);
     expect(isPointerOnly("")).toBe(false);
   });
 });
@@ -231,6 +234,99 @@ describe("measureProjects", () => {
   });
 });
 
+describe("scan safety", () => {
+  test("symlinks: CLAUDE.md -> AGENTS.md is skipped, any other link is measured as its own path", () => {
+    const base = scratch();
+    project(base, calendar, {
+      "docs/agent-guide.md": lines(400),
+      "AGENTS.md": { symlink: "docs/agent-guide.md" },
+      "CLAUDE.md": { symlink: "AGENTS.md" },
+      "sub/CLAUDE.md": { symlink: "../docs/agent-guide.md" },
+      "sub/AGENTS.md": lines(3),
+    });
+    const results = measureProjects(config({ [calendar]: { repo: join(base, calendar) } }), { home: base });
+    expect(results.map(formatRow)).toEqual([
+      `${calendar}\tAGENTS.md\t400\t300\tover`,
+      `${calendar}\tsub/AGENTS.md\t3\t300\tok`,
+      `${calendar}\tsub/CLAUDE.md\t400\t300\tover`,
+    ]);
+  });
+
+  test("a link out of the tree or dangling makes the project unchecked", () => {
+    const base = scratch();
+    project(base, calendar, { "AGENTS.md": { symlink: "../outside.md" } });
+    project(base, coordination, { "CLAUDE.md": { symlink: "missing.md" } });
+    const results = measureProjects(
+      config({ [calendar]: { repo: join(base, calendar) }, [coordination]: { repo: join(base, coordination) } }),
+      { home: base },
+    );
+    expect(results.map(formatRow)).toEqual([
+      `${calendar}\t-\t-\t-\tunchecked\tcannot resolve AGENTS.md`,
+      `${coordination}\t-\t-\t-\tunchecked\tcannot resolve CLAUDE.md`,
+    ]);
+  });
+
+  test("a directory inside another checkout is not mistaken for that checkout", () => {
+    const base = scratch();
+    const parent = project(base, calendar, { "AGENTS.md": lines(5), "vendor/.keep": "" });
+    const results = measureProjects(config({ [coordination]: { repo: join(parent, "vendor") } }), { home: base });
+    expect(results.map(formatRow)).toEqual([`${coordination}\t-\t-\t-\tunchecked\tnot a git repository root`]);
+  });
+
+  test("a bare repository is checked as itself", () => {
+    const base = scratch();
+    project(base, calendar, { "AGENTS.md": lines(5) });
+    const bare = join(base, `${calendar}.git`);
+    sh(bare, ["remote", "add", "origin", bare]);
+    const results = measureProjects(config({ [calendar]: { repo: bare } }), { home: base });
+    expect(results.map(formatRow)).toEqual([`${calendar}\tAGENTS.md\t5\t300\tok`]);
+  });
+
+  test("the missing-branch reason does not depend on the caller's locale", () => {
+    const base = scratch();
+    project(base, calendar, { "AGENTS.md": lines(5) }, "main");
+    const saved = { LANG: process.env.LANG, LC_ALL: process.env.LC_ALL, LANGUAGE: process.env.LANGUAGE };
+    process.env.LANG = process.env.LC_ALL = process.env.LANGUAGE = "de_DE.UTF-8";
+    try {
+      const results = measureProjects(config({ [calendar]: { repo: join(base, calendar) } }), { home: base });
+      expect(results.map(formatRow)).toEqual([`${calendar}\t-\t-\t-\tunchecked\tbranch not found`]);
+    } finally {
+      for (const [key, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  });
+
+  test("a committed path with a tab or newline stays one TSV record", () => {
+    const base = scratch();
+    project(base, calendar, { "we\tird\ndir/AGENTS.md": lines(2) });
+    const rows = measureProjects(config({ [calendar]: { repo: join(base, calendar) } }), { home: base }).map(formatRow);
+    expect(rows).toEqual([`${calendar}\twe\\tird\\ndir/AGENTS.md\t2\t300\tok`]);
+    expect(rows[0]!.split("\t")).toHaveLength(5);
+    expect(escapeField("a\\b")).toBe("a\\\\b");
+  });
+
+  test("branch names must be literal refnames; the scan reports config it cannot use", () => {
+    for (const ok of ["master", "main", "release/2026-11"]) expect(isLiteralBranchName(ok)).toBe(true);
+    for (const bad of ["*", "feat/*", "a..b", "-x", "a b", "x.lock", "", "a@{1}", ".hidden", "a/"]) {
+      expect(isLiteralBranchName(bad)).toBe(false);
+    }
+    const cfg = config({
+      [calendar]: { repo: 42 as unknown as string },
+      [coordination]: { repo: "~/x", integrationBranch: "feat/*" },
+      [integration]: { repo: "~/y" },
+    });
+    expect(scanConfigProblems(cfg)).toEqual([
+      `projects.${calendar}.repo must be a non-empty string`,
+      `projects.${coordination}.integrationBranch must be a literal branch name`,
+    ]);
+    expect(scanConfigProblems(config({}, { integrationBranch: "*" }))).toEqual([
+      "integrationBranch must be a literal branch name",
+    ]);
+  });
+});
+
 describe("cli-agents-length", () => {
   function run(root: string) {
     return spawnSync("bun", [CLI], { cwd: root, encoding: "utf8", env: { ...process.env, HOME: root } });
@@ -246,15 +342,23 @@ describe("cli-agents-length", () => {
     expect(result.status).toBe(1);
   });
 
-  test("outside a data repo, or with a bad configuration, exits 4 and prints no rows", () => {
+  test("outside a data repo, without loops.json, or with a bad configuration, exits 4 and prints no rows", () => {
     const root = scratch();
     let result = run(root);
     expect(result.status).toBe(4);
     expect(result.stdout).toBe("");
     writeFileSync(join(root, "BOARD.md"), "# Board\n");
+    result = run(root);
+    expect(result.status).toBe(4);
+    expect(result.stderr).toContain("no loops.json");
     writeFileSync(join(root, "loops.json"), JSON.stringify({ agentsDoc: { maxLines: -1 } }));
     result = run(root);
     expect(result.status).toBe(4);
     expect(result.stderr).toContain("agentsDoc.maxLines must be a positive integer");
+    writeFileSync(join(root, "loops.json"), JSON.stringify({ projects: { [calendar]: { repo: 7 } } }));
+    result = run(root);
+    expect(result.status).toBe(4);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toContain(`projects.${calendar}.repo must be a non-empty string`);
   });
 });

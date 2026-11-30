@@ -290,9 +290,11 @@ Run from the data-repo root:
   linked tickets; plans only without `--apply`. Other subcommands:
   `references/tracker-sync.md`.
 - `bun run tickets <item-slug>` - the commit reference for that item's tickets.
-- `bun run agents-length` - report-only: every registered project's committed `AGENTS.md`
-  and `CLAUDE.md` against `loops.json → agentsDoc.maxLines` (default 300; per-project
-  override). Exit bits +1 over a limit, +2 a project unchecked; 4 could not run.
+- `bun run agents-length` - every registered project's committed `AGENTS.md` and
+  `CLAUDE.md` against `loops.json → agentsDoc.maxLines` (default 300; per-project override),
+  skipping a `CLAUDE.md` that only links or points to `AGENTS.md`. Changes no file; it
+  fetches each project's integration branch, which updates that remote-tracking ref. Exit
+  bits +1 over a limit, +2 a project unchecked; 4 could not run.
 - `bun run dispatch plan|tick|status|pause|resume` - central dispatch, the program that
   claims eligible items and starts each on a configured worker host (loops-dispatch →
   Central dispatch); off unless `loops.json → dispatch` enables it.

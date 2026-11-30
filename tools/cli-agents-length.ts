@@ -7,11 +7,11 @@
 // could not check (`project - - - unchecked reason`).
 // Exit: 0 all checked and within limits; +1 a file is over its limit; +2 a project was
 // unchecked (the bits combine, so 3 is both); 4 the check could not run at all (not a data
-// repo, or an invalid configuration) and printed no rows.
+// repo, no loops.json, or an invalid configuration) and printed no rows.
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { exitCode, formatRow, measureProjects } from "./agents-length.ts";
+import { exitCode, formatRow, measureProjects, scanConfigProblems } from "./agents-length.ts";
 import { loadConfig, type LoopsConfig } from "./config.ts";
 
 const ROOT = process.cwd();
@@ -21,11 +21,23 @@ if (!existsSync(join(ROOT, "BOARD.md"))) {
   process.exit(4);
 }
 
+// Without loops.json the shared loader returns an empty registry, which would report a
+// scan of nothing as clean.
+if (!existsSync(join(ROOT, "loops.json"))) {
+  console.error(`no loops.json in ${ROOT} - the project registry is required`);
+  process.exit(4);
+}
+
 let config: LoopsConfig;
 try {
   config = loadConfig(ROOT);
 } catch (error) {
   console.error(`invalid loops.json: ${(error as Error).message}`);
+  process.exit(4);
+}
+const problems = scanConfigProblems(config);
+if (problems.length > 0) {
+  for (const problem of problems) console.error(`invalid loops.json: ${problem}`);
   process.exit(4);
 }
 
