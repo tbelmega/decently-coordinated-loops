@@ -1304,8 +1304,14 @@ async function startReview(options: StartOptions): Promise<void> {
       // full) proves the full range with the personas built to cover it, the round-1 ones;
       // the confirmation persona classifies the obligations and audits the fix delta, as on
       // a scoped round. Asked to cover a large full range itself, it reported only the
-      // files it read and failed every attempt. Without a fix delta the range is the one
-      // round 1 already proved, so confirmation keeps it alone.
+      // files it read and failed every attempt. The fix delta is whatever was committed
+      // since the last reviewed HEAD, obligation or not (a rejection may be followed by a
+      // test backing it). Without one the range is the one round 1 already proved, and in
+      // a base-delta round the HEAD delta is upstream code, so confirmation keeps those
+      // rounds alone.
+      const fixDeltaRange = auditKind !== "base-delta" && previousHeadSha && previousHeadSha !== headSha
+        ? {baseSha: previousHeadSha, headSha}
+        : undefined;
       // The personas of this round stay; the round-1 ones join them. Without any
       // persona but confirmation, confirmation keeps the full range itself.
       const fullRangePersonas = [
@@ -1315,7 +1321,7 @@ async function startReview(options: StartOptions): Promise<void> {
         ]),
       ].filter((persona) => persona.name !== "confirmation");
       const splitPersonas =
-        !scopedRange && remediationRange && confirmationPersona && fullRangePersonas.length > 0
+        !scopedRange && fixDeltaRange && confirmationPersona && fullRangePersonas.length > 0
           ? [confirmationPersona, ...fullRangePersonas]
           : undefined;
       const activePersonas = usingPersonas
@@ -1453,16 +1459,16 @@ async function startReview(options: StartOptions): Promise<void> {
             context.rewrites,
           )
         : manifest;
-      const fixDeltaManifest = splitPersonas && remediationRange
+      const fixDeltaManifest = splitPersonas && fixDeltaRange
         ? createManifest(
             repository,
-            remediationRange.baseSha,
+            fixDeltaRange.baseSha,
             headSha,
             options.metadataPaths,
             context.references,
             currentPatchIds,
-            baseDeltaRange,
-            remediationRange,
+            undefined,
+            fixDeltaRange,
             context.rewrites,
           )
         : undefined;

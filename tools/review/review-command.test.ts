@@ -3045,6 +3045,24 @@ describe("cli-review persona engine (C2/C3)", () => {
       expect(coveredPaths(round, "confirmation")).toEqual(["fix.txt"]);
     });
 
+    test("a fix inside a file the item already changed gives confirmation only the fix hunks", () => {
+      const { repository, dataRepo } = confirmationSetup();
+      writeFileSync(`${repository}/change.txt`, "review me\nsecond line of the fix\n");
+      git(repository, ["add", "change.txt"]);
+      git(repository, ["commit", "-q", "-m", "Fix inside the changed file"]);
+      expect(runStart(repository, dataRepo, "persona-item", "master").status).toBe(0);
+      const round = readItemLedger(repository, "persona-item").rounds[1];
+      const hunksOf = (pass: string, path: string): string[] =>
+        round.audit.passes
+          .find((entry: any) => entry.pass === pass)
+          .coverage.files.find((file: any) => file.path === path).hunks;
+      const manifestHunks = round.audit.manifest.files.find((file: any) => file.path === "change.txt").hunks;
+      expect(hunksOf("diff", "change.txt")).toEqual(manifestHunks);
+      // The fix appended line 2; the item's own change to line 1 stays with the full-range passes.
+      expect(hunksOf("confirmation", "change.txt").map((hunk: string) => hunk.replace(/^@@ | @@.*$/g, ""))).toEqual(["-1,0 +2,1"]);
+      expect(hunksOf("confirmation", "change.txt")).not.toEqual(manifestHunks);
+    });
+
     test("accepts confirmation coverage of only the fix-delta files it inspected", () => {
       const { repository, dataRepo } = confirmationSetup();
       writeFileSync(`${repository}/second-fix.txt`, "more of the fix\n");
@@ -3063,6 +3081,60 @@ describe("cli-review persona engine (C2/C3)", () => {
       const result = runStart(repository, dataRepo, "persona-item", "master", {FAKE_SKIP_FILE: "1", FAKE_SKIP_FILE_PASS: "diff"});
       expect(result.status).toBe(1);
       expect(result.stderr).toContain("diff pass failed: coverage is incomplete");
+    });
+
+    test("splits a round after a rejected finding and a follow-up commit", () => {
+      // A rejection opens no obligation, but the committed delta since the last reviewed
+      // HEAD still needs the full range proven by the round-1 personas.
+      const { repository } = createReviewRepository();
+      const dataRepo = createPersonaDataRepo();
+      expect(
+        runStart(repository, dataRepo, "persona-item", "master", {FAKE_FINDINGS_JSON: finding("P1")}).status,
+      ).toBe(0);
+      expect(
+        runDisposition(repository, "persona-item", "E1-R1-F1", "rejected", "not a defect", ["--data-repo", dataRepo]).status,
+      ).toBe(0);
+      writeFileSync(`${repository}/fix.txt`, "a test backing the rejection\n");
+      git(repository, ["add", "fix.txt"]);
+      git(repository, ["commit", "-q", "-m", "Test the boundary"]);
+      expect(runStart(repository, dataRepo, "persona-item", "master").status).toBe(0);
+      const round = readItemLedger(repository, "persona-item").rounds[1];
+      expect(round.audit.passes.map((pass: any) => pass.pass).sort()).toEqual(["adversarial", "confirmation", "diff"]);
+      expect(coveredPaths(round, "diff")).toEqual(["change.txt", "fix.txt"]);
+      expect(coveredPaths(round, "confirmation")).toEqual(["fix.txt"]);
+    });
+
+    test("keeps a patch-equivalent rebase round on confirmation alone", () => {
+      // After a rebase that replays an unchanged patch series, the HEAD delta is upstream
+      // code, not a fix; the base-delta round keeps its own composition.
+      const { repository } = createReviewRepository();
+      const dataRepo = createPersonaDataRepo();
+      mkdirSync(`${repository}/docs`, {recursive: true});
+      writeFileSync(`${repository}/docs/limits.md`, "The lock is an optimisation; loss is tolerated.\n");
+      git(repository, ["add", "docs/limits.md"]);
+      git(repository, ["commit", "-q", "-m", "Document the limitation"]);
+      expect(
+        runStart(repository, dataRepo, "persona-item", "master", {FAKE_FINDINGS_JSON: finding("P2")}).status,
+      ).toBe(0);
+      expect(
+        runDisposition(repository, "persona-item", "E1-R1-F1", "accepted-as-limitation", "below the bar", [
+          "--doc",
+          "docs/limits.md",
+          "--data-repo",
+          dataRepo,
+        ]).status,
+      ).toBe(0);
+      const branch = git(repository, ["branch", "--show-current"]);
+      git(repository, ["switch", "-q", "master"]);
+      writeFileSync(`${repository}/base-two.txt`, "new base\n");
+      git(repository, ["add", "base-two.txt"]);
+      git(repository, ["commit", "-q", "-m", "Advance base"]);
+      git(repository, ["switch", "-q", branch]);
+      git(repository, ["rebase", "-q", "master"]);
+      expect(runStart(repository, dataRepo, "persona-item", "master").status).toBe(0);
+      const round = readItemLedger(repository, "persona-item").rounds.at(-1);
+      expect(round.audit.kind).toBe("base-delta");
+      expect(round.audit.passes.map((pass: any) => pass.pass)).toEqual(["confirmation"]);
     });
 
     test("with only a confirmation persona keeps it on the full range with complete coverage", () => {
