@@ -24,9 +24,10 @@ project's `PROJECTS.md` entry differs, they win.
   even on the integration branch, when all of these hold:
   - the owner, attended and in this session, asked for the change to be made there;
   - it changes no code of any kind (application, tests, tooling, infrastructure, shared
-    packages) and no generated runtime output: documentation, agent instructions and
-    settings qualify by that effect, not by file type, and a project's `PROJECTS.md` entry
-    may name paths that never qualify;
+    packages), no generated runtime output, and nothing that changes infrastructure or
+    runtime behavior: documentation, agent instructions and settings qualify by that
+    effect, not by file type (a setting that a build, deploy or running system reads does
+    not), and a project's `PROJECTS.md` entry may name paths that never qualify;
   - the integration branch has a remote, so the change can wait locally for review.
 
   It stays a work-stream with its board item, quality gate and review. Commit it, but make
