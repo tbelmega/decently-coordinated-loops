@@ -48,11 +48,14 @@ export function countLines(text: string): number {
 }
 
 const IMPORT_LINE = /^@(\.\/)?AGENTS\.md$/;
-/** "See AGENTS.md.", "Read [AGENTS.md](AGENTS.md) for the agent guide to this repo." A
- * sentence carrying anything beyond the reference and an optional "for ..." clause does not
- * match, so a file with its own rule is measured. */
-const REFERENCE_LINE =
-  /^(see|read|follow) (`?AGENTS\.md`?|\[`?AGENTS\.md`?\]\((\.\/)?AGENTS\.md\))( for [^.;:!?]*)?\.?$/i;
+/** "See AGENTS.md.", "Read [AGENTS.md](AGENTS.md) for the agent guide to this repo." The
+ * only clause allowed after the reference is a fixed phrase naming the guide, so a sentence
+ * that carries any instruction of its own does not match and the file is measured. */
+const REFERENCE_LINE = new RegExp(
+  "^(see|read|follow) (`?AGENTS\\.md`?|\\[`?AGENTS\\.md`?\\]\\((\\./)?AGENTS\\.md\\))" +
+    "( for (the )?(agent|agents'?|project) (guide|instructions)( (to|for|in|of) this (repo|repository|project))?)?\\.?$",
+  "i",
+);
 
 /** True when a `CLAUDE.md` only points at `AGENTS.md`: every non-blank line is an
  * `@AGENTS.md` import or a bare reference sentence. Such a file adds no instructions of
@@ -72,10 +75,25 @@ export function isLiteralBranchName(name: unknown): name is string {
   return !name.split("/").some((part) => part.startsWith(".") || part.endsWith(".lock"));
 }
 
+/** The raw `loops.json` must declare its registry: the shared loader turns a missing,
+ * null or mistyped `projects` field into an empty registry, which would scan nothing and
+ * report it clean. An explicitly empty object is a valid (empty) registry. */
+export function rawRegistryProblem(raw: unknown): string | undefined {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return "loops.json must be a JSON object";
+  const projects = (raw as { projects?: unknown }).projects;
+  if (typeof projects !== "object" || projects === null || Array.isArray(projects)) {
+    return "projects must be an object of registered projects";
+  }
+  return undefined;
+}
+
 /** What the scan needs from `loops.json` that the shared loader does not validate. An
  * empty list means it can run; anything else is a configuration error, not a finding. */
 export function scanConfigProblems(config: LoopsConfig): string[] {
   const problems: string[] = [];
+  if (typeof config.projects !== "object" || config.projects === null || Array.isArray(config.projects)) {
+    return ["projects must be an object of registered projects"];
+  }
   if (!isLiteralBranchName(config.integrationBranch)) problems.push("integrationBranch must be a literal branch name");
   for (const [name, project] of Object.entries(config.projects)) {
     if (typeof project !== "object" || project === null) {

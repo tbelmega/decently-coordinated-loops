@@ -8,10 +8,10 @@
 // Exit: 0 all checked and within limits; +1 a file is over its limit; +2 a project was
 // unchecked (the bits combine, so 3 is both); 4 the check could not run at all (not a data
 // repo, no loops.json, or an invalid configuration) and printed no rows.
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { exitCode, formatRow, measureProjects, scanConfigProblems } from "./agents-length.ts";
+import { exitCode, formatRow, measureProjects, rawRegistryProblem, scanConfigProblems } from "./agents-length.ts";
 import { loadConfig, type LoopsConfig } from "./config.ts";
 
 const ROOT = process.cwd();
@@ -30,6 +30,8 @@ if (!existsSync(join(ROOT, "loops.json"))) {
 
 let config: LoopsConfig;
 try {
+  const registry = rawRegistryProblem(JSON.parse(readFileSync(join(ROOT, "loops.json"), "utf8")));
+  if (registry !== undefined) throw new Error(registry);
   config = loadConfig(ROOT);
 } catch (error) {
   console.error(`invalid loops.json: ${(error as Error).message}`);

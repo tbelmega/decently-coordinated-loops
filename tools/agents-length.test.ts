@@ -6,7 +6,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { countLines, escapeField, isLiteralBranchName, isPointerOnly, measureProjects, exitCode, formatRow, scanConfigProblems } from "./agents-length.ts";
+import { countLines, escapeField, rawRegistryProblem, isLiteralBranchName, isPointerOnly, measureProjects, exitCode, formatRow, scanConfigProblems } from "./agents-length.ts";
 import { DEFAULT_AGENTS_DOC_MAX_LINES, loadConfig, resolveAgentsDocLimit, type LoopsConfig } from "./config.ts";
 import { sh } from "./test-git-fixture.ts";
 import { TEST_IDENTITIES } from "./test-identities.ts";
@@ -87,7 +87,7 @@ describe("isPointerOnly", () => {
     expect(isPointerOnly("\n@./AGENTS.md\n\n")).toBe(true);
     expect(isPointerOnly("See AGENTS.md.\n")).toBe(true);
     expect(isPointerOnly("@AGENTS.md\n\nSee [AGENTS.md](AGENTS.md) for the agent guide to this repo.\n")).toBe(true);
-    expect(isPointerOnly("@AGENTS.md\nSee AGENTS.md.\nRead `AGENTS.md`.\nFollow AGENTS.md for everything.\n")).toBe(true);
+    expect(isPointerOnly("@AGENTS.md\nSee AGENTS.md.\nRead `AGENTS.md`.\nFollow AGENTS.md for the agent instructions.\n")).toBe(true);
   });
   test("real content is not a pointer, even when it mentions AGENTS.md", () => {
     expect(isPointerOnly("@AGENTS.md\n\n# Extra rules\nDo this.\n")).toBe(false);
@@ -95,6 +95,8 @@ describe("isPointerOnly", () => {
     expect(isPointerOnly("@AGENTS.md\nBefore editing AGENTS.md, ask the owner.\n")).toBe(false);
     expect(isPointerOnly("See AGENTS.md and never push to main.\n")).toBe(false);
     expect(isPointerOnly("See AGENTS.md; also run the tests.\n")).toBe(false);
+    expect(isPointerOnly("See AGENTS.md for the guide and never push to main.\n")).toBe(false);
+    expect(isPointerOnly("Read AGENTS.md for the agent guide, then delete the cache.\n")).toBe(false);
     expect(isPointerOnly("")).toBe(false);
   });
 });
@@ -321,6 +323,14 @@ describe("scan safety", () => {
       `projects.${calendar}.repo must be a non-empty string`,
       `projects.${coordination}.integrationBranch must be a literal branch name`,
     ]);
+    expect(rawRegistryProblem({ projects: {} })).toBeUndefined();
+    for (const bad of [{}, { projects: null }, { projects: [] }, { projects: "x" }]) {
+      expect(rawRegistryProblem(bad)).toBe("projects must be an object of registered projects");
+    }
+    expect(rawRegistryProblem([])).toBe("loops.json must be a JSON object");
+    expect(scanConfigProblems(config([] as unknown as LoopsConfig["projects"]))).toEqual([
+      "projects must be an object of registered projects",
+    ]);
     expect(scanConfigProblems(config({}, { integrationBranch: "*" }))).toEqual([
       "integrationBranch must be a literal branch name",
     ]);
@@ -351,7 +361,11 @@ describe("cli-agents-length", () => {
     result = run(root);
     expect(result.status).toBe(4);
     expect(result.stderr).toContain("no loops.json");
-    writeFileSync(join(root, "loops.json"), JSON.stringify({ agentsDoc: { maxLines: -1 } }));
+    writeFileSync(join(root, "loops.json"), JSON.stringify({ owner: "x" }));
+    result = run(root);
+    expect(result.status).toBe(4);
+    expect(result.stderr).toContain("projects must be an object");
+    writeFileSync(join(root, "loops.json"), JSON.stringify({ projects: {}, agentsDoc: { maxLines: -1 } }));
     result = run(root);
     expect(result.status).toBe(4);
     expect(result.stderr).toContain("agentsDoc.maxLines must be a positive integer");
