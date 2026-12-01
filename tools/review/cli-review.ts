@@ -487,10 +487,20 @@ function readLedger(path: string): ReviewLedger {
   return parseReviewLedger(JSON.parse(readFileSync(path, "utf8")));
 }
 
-async function writeLedger(ledger: ReviewLedger, paths: { jsonPath: string; markdownPath: string }): Promise<void> {
+/** Replacing the JSON is the commit point of every ledger change; the Markdown is a view
+ * rendered from it, which the next write of the ledger rewrites when a write left it behind. */
+async function writeLedgerJson(ledger: ReviewLedger, paths: { jsonPath: string }): Promise<void> {
   mkdirSync(dirname(paths.jsonPath), { recursive: true });
   await writeFileAtomically(paths.jsonPath, `${JSON.stringify(ledger, null, 2)}\n`);
+}
+
+async function writeLedgerMarkdown(ledger: ReviewLedger, paths: { markdownPath: string }): Promise<void> {
   await writeFileAtomically(paths.markdownPath, renderReviewLedger(ledger));
+}
+
+async function writeLedger(ledger: ReviewLedger, paths: { jsonPath: string; markdownPath: string }): Promise<void> {
+  await writeLedgerJson(ledger, paths);
+  await writeLedgerMarkdown(ledger, paths);
 }
 
 /** A snapshot COPY, not a move: the live ledger continues at the same path with every
@@ -961,6 +971,7 @@ async function startReview(options: StartOptions): Promise<void> {
     let freshRoutingEpoch = false;
     let auditKind: ReviewRoundAudit["kind"] = "full";
     let baseDeltaRange: {baseSha: string; headSha: string} | undefined;
+    let pendingBase: Pick<ReviewLedger, "baseRef" | "baseSha" | "patchIds"> | undefined;
     try {
       ledger = readLedger(paths.jsonPath);
       if (ledger.branch !== branch) throw new Error(`review ledger branch is ${ledger.branch}, expected ${branch}`);
@@ -979,7 +990,10 @@ async function startReview(options: StartOptions): Promise<void> {
           }
           baseDeltaRange = {baseSha: ledger.baseSha, headSha: resolvedBaseSha};
           baseSha = resolvedBaseSha;
-          ledger = {...ledger, baseRef: options.baseRef, baseSha, patchIds: currentPatchIds};
+          // The ledger keeps the reviewed base until the round that audits the delta is
+          // recorded. A failed attempt persists the old base, so its retry is again a
+          // base-delta round instead of a same-base round with the delta in no manifest.
+          pendingBase = {baseRef: options.baseRef, baseSha, patchIds: currentPatchIds};
           auditKind = "base-delta";
         } else {
           snapshotReviewEvidence(ledger, paths);
@@ -1074,6 +1088,7 @@ async function startReview(options: StartOptions): Promise<void> {
     );
     ledger = {...ledger, routingVersion: 1, implementerIdentity};
     let attemptRouting: ReviewRoutingEvidence | undefined;
+    let roundRecorded: {ledger: ReviewLedger; logicalRound: number; epoch: number};
     let modelLabel = options.model ?? `${options.reviewer?.id ?? "reviewer"} (default)`;
     try {
       const obligations = openObligations(ledger);
@@ -1722,7 +1737,7 @@ async function startReview(options: StartOptions): Promise<void> {
         ...(shadowStats.length > 0 ? {shadowPassStats: shadowStats} : {}),
         ...(severityFloorActive ? {notes: combined.notes} : {}),
       });
-      ledger = addReviewRound(ledger, {
+      const recorded = carryForwardDispositions(addReviewRound({...ledger, ...pendingBase}, {
         headSha,
         model: modelLabel,
         reviewedAt: new Date().toISOString(),
@@ -1761,24 +1776,55 @@ async function startReview(options: StartOptions): Promise<void> {
         },
         ...(stepBack ? {stepBack} : {}),
         ...(attemptRouting ? {routing: attemptRouting} : {}),
-      });
-      ledger = carryForwardDispositions(ledger);
-      await writeLedger(ledger, paths);
-      process.stdout.write(
-        `Review round ${pendingLogicalRound} (epoch ${pendingEpoch}) written to ${paths.markdownPath}\n`,
-      );
+      }));
+      // The round counts as recorded once this JSON replacement succeeds, and not before.
+      await writeLedgerJson(recorded, paths);
+      roundRecorded = {ledger: recorded, logicalRound: pendingLogicalRound, epoch: pendingEpoch};
     } catch (error: unknown) {
+      // `ledger` is the ledger as this attempt found it (with its base still unadvanced),
+      // never one holding the round, so the failure is charged to the attempted round.
       const reason = error instanceof Error ? error.message : String(error);
-      ledger = recordReviewFailure(ledger, {
+      const failed = recordReviewFailure(ledger, {
         headSha,
         model: modelLabel,
         attemptedAt: new Date().toISOString(),
         reason,
         ...(attemptRouting ? {routing: attemptRouting} : {}),
       });
-      await writeLedger(ledger, paths);
+      // The same commit point as a round: the attempt is recorded once its JSON is
+      // replaced, and a later Markdown error says so rather than calling it unrecorded.
+      try {
+        await writeLedgerJson(failed, paths);
+      } catch (recordError: unknown) {
+        throw new Error(
+          `${reason}; the failed attempt could not be recorded either: ${recordError instanceof Error ? recordError.message : String(recordError)}`,
+        );
+      }
+      try {
+        await writeLedgerMarkdown(failed, paths);
+      } catch (markdownError: unknown) {
+        throw new Error(
+          `${reason}; the failed attempt is recorded in ${paths.jsonPath}, but its Markdown evidence could not be written: ` +
+            `${markdownError instanceof Error ? markdownError.message : String(markdownError)}. ` +
+            `${paths.markdownPath} shows the previous state until the next command that writes this ledger rewrites it.`,
+        );
+      }
       throw error;
     }
+    // After the commit nothing records a failure: the round stands. A Markdown write that
+    // fails here leaves the view at the previous state until the next ledger write.
+    try {
+      await writeLedgerMarkdown(roundRecorded.ledger, paths);
+    } catch (error: unknown) {
+      throw new Error(
+        `review round ${roundRecorded.logicalRound} is recorded (epoch ${roundRecorded.epoch}) in ${paths.jsonPath}, ` +
+          `but its Markdown evidence could not be written: ${error instanceof Error ? error.message : String(error)}. ` +
+          `${paths.markdownPath} shows the previous state until the next command that writes this ledger rewrites it.`,
+      );
+    }
+    process.stdout.write(
+      `Review round ${roundRecorded.logicalRound} (epoch ${roundRecorded.epoch}) written to ${paths.markdownPath}\n`,
+    );
   } finally {
     await releaseLock();
   }

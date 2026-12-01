@@ -65,7 +65,8 @@ write that fails partway. A rollback added for the first drew a new remediation 
 in each of four rounds, every one about a failure boundary rather than round composition,
 so on the owner's ruling it was removed again and moved to its own work item, where the
 alternative of advancing the base only together with the recorded round can be designed
-whole.
+whole. That design (the base advancing with the round) has since shipped; its rules are in
+`review-ledger-invariants.md` under review epochs, rounds, and attempts.
 
 ## Open remediation obligations covered
 

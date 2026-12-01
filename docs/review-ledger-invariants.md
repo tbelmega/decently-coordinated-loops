@@ -46,6 +46,22 @@ round-coordinate mechanisms. `tools/review/review-ledger.ts` is the enforcement 
 - Finding and round identifiers include epoch and logical round, including epoch 1.
 - The configured round cap counts completed rounds in the active epoch only.
 - Failed attempts attach to the pending logical round and do not consume the round cap.
+- A round counts as recorded once the canonical JSON ledger holding it has replaced the
+  previous one, and not before. A failure before that point is recorded against the
+  ledger as the attempt found it, never one holding the round; after it, no failure is
+  recorded. A failed attempt is recorded at the same commit point, and the CLI reports
+  it as recorded whenever its JSON was replaced, even if the Markdown write then failed.
+- A patch-equivalent rebase advances the ledger base only together with the round that
+  audits the base delta, so a failed attempt leaves the old base and its retry is again a
+  base-delta round. A changed-patch supersession persists with the failure, because its
+  retry is the new epoch's full round.
+- The Markdown ledger is a view of the JSON that every ledger write rewrites. A Markdown
+  write that fails after the JSON commit is reported as such, naming the recorded round or
+  attempt; the view shows the previous state until the next ledger write. Detecting and
+  repairing that stale view is not solved yet.
+- Creating the review lock removes it again when recording its owner fails; when that
+  removal fails too, the error names the lock to remove by hand.
+- An atomic write fails only when its rename did not happen.
 - Attempt suffixes are lowercase alphabetic sequences allocated within one epoch and
   logical round.
 - Legacy failures derive their historical epoch and pending logical round from their

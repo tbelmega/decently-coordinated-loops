@@ -4201,3 +4201,137 @@ describe("cli-review carry-over", () => {
     expect(result.stderr).toContain("HEAD is the reviewed HEAD; there is nothing to carry over");
   });
 });
+
+const LEDGER_WRITE_FAULTS = resolve(import.meta.dirname, "../__fixtures__/ledger-write-faults.ts");
+
+/** runStart with a one-shot ledger write fault: the command's first write of the named
+ * evidence kind fails, as on a full disk, and every later write succeeds. */
+function runStartWithWriteFault(
+  repository: string,
+  dataRepo: string,
+  item: string,
+  fault: "json" | "markdown",
+  extraEnv: Record<string, string> = {},
+) {
+  mkdirSync(`${dataRepo}/items`, {recursive: true});
+  const itemPath = `${dataRepo}/items/${item}.md`;
+  if (!existsSync(itemPath)) {
+    writeFileSync(itemPath, `---\ntitle: Review test\nproject: test\nstate: in-progress\nowner: test\nautonomy: autonomous\nnext-actor: agent\nnext-step: Review\nupdated: 2026-07-23\n---\n`);
+  }
+  const state = join(mkdtempSync(`${tmpdir()}/loops-ledger-fault-`), "fired");
+  const result = spawnSync(
+    "bun",
+    ["run", "--preload", LEDGER_WRITE_FAULTS, CLI, "start", "--item", item, "--base", "master", "--data-repo", dataRepo],
+    {
+      cwd: repository,
+      encoding: "utf8",
+      env: {...process.env, CODEX_BIN: createFakeCodex(), LEDGER_WRITE_FAULT: fault, LEDGER_WRITE_FAULT_STATE: state, ...extraEnv},
+    },
+  );
+  return {...result, faultFired: existsSync(state)};
+}
+
+describe("cli-review failed attempts and partial ledger writes", () => {
+  test("a failed base-delta attempt keeps the old base so the retry audits the base delta again", () => {
+    const {repository, baseSha} = createReviewRepository();
+    const item = "failed-base-delta";
+    const dataRepo = createReviewDataRepo(5);
+    expect(runStart(repository, dataRepo, item).status).toBe(0);
+
+    git(repository, ["switch", "-q", "master"]);
+    writeFileSync(`${repository}/base-two.txt`, "new base\n");
+    git(repository, ["add", "base-two.txt"]);
+    git(repository, ["commit", "-q", "-m", "Advance base"]);
+    const newBaseSha = git(repository, ["rev-parse", "HEAD"]);
+    git(repository, ["switch", "-q", "feature/review-receipt"]);
+    git(repository, ["rebase", "-q", "master"]);
+
+    const failed = runStart(repository, dataRepo, item, "master", {FAKE_FAIL_PASS: "integration"});
+    expect(failed.status).not.toBe(0);
+    const afterFailure = readLedgerJson(repository, item);
+    expect(afterFailure.baseSha).toBe(baseSha);
+    expect(afterFailure.rounds).toHaveLength(1);
+    expect(afterFailure.failures).toHaveLength(1);
+    expect(afterFailure.failures[0].logicalRound).toBe(2);
+
+    const retry = runStart(repository, dataRepo, item);
+    expect(retry.status).toBe(0);
+    const ledger = readLedgerJson(repository, item);
+    expect(ledger.baseSha).toBe(newBaseSha);
+    expect(ledger.rounds).toHaveLength(2);
+    expect(ledger.rounds[1].audit.kind).toBe("base-delta");
+    expect(ledger.rounds[1].audit.manifest.files.map((file: {path: string}) => file.path)).toContain("base-two.txt");
+  });
+
+  test("a JSON write failure records the attempt and its routing against the ledger before the round", () => {
+    const {repository} = createReviewRepository();
+    const item = "json-write-fault";
+    const dataRepo = createReviewDataRepo(5);
+
+    const failed = runStartWithWriteFault(repository, dataRepo, item, "json");
+    expect(failed.faultFired).toBe(true);
+    expect(failed.status).not.toBe(0);
+    expect(failed.stderr).toContain("injected ledger write fault");
+    const afterFailure = readLedgerJson(repository, item);
+    expect(afterFailure.rounds).toHaveLength(0);
+    expect(afterFailure.failures).toHaveLength(1);
+    expect(afterFailure.failures[0].logicalRound).toBe(1);
+    expect(afterFailure.failures[0].routing).toBeDefined();
+
+    const retry = runStart(repository, dataRepo, item);
+    expect(retry.status).toBe(0);
+    const ledger = readLedgerJson(repository, item);
+    expect(ledger.rounds).toHaveLength(1);
+    expect(ledger.rounds[0].routing.retryOf).toBe("E1-R1-a");
+  });
+
+  test("a Markdown write failure after the JSON commit records no failure and says the view is stale", () => {
+    const {repository} = createReviewRepository();
+    const item = "markdown-write-fault";
+    const dataRepo = createReviewDataRepo(5);
+
+    const failed = runStartWithWriteFault(repository, dataRepo, item, "markdown");
+    expect(failed.faultFired).toBe(true);
+    expect(failed.status).not.toBe(0);
+    expect(failed.stderr).toContain("round 1 is recorded");
+    expect(failed.stderr).toContain("shows the previous state until the next command that writes this ledger");
+    const ledger = readLedgerJson(repository, item);
+    expect(ledger.rounds).toHaveLength(1);
+    expect(ledger.failures ?? []).toHaveLength(0);
+  });
+
+  test("a failed attempt whose Markdown write fails is reported as recorded", () => {
+    const {repository} = createReviewRepository();
+    const item = "failed-attempt-markdown-fault";
+    const dataRepo = createReviewDataRepo(5);
+
+    const failed = runStartWithWriteFault(repository, dataRepo, item, "markdown", {FAKE_FAIL_PASS: "adversarial"});
+    expect(failed.faultFired).toBe(true);
+    expect(failed.status).not.toBe(0);
+    expect(failed.stderr).toContain("the failed attempt is recorded");
+    expect(failed.stderr).not.toContain("could not be recorded");
+    expect(failed.stderr).toContain("shows the previous state until the next command that writes this ledger");
+    const ledger = readLedgerJson(repository, item);
+    expect(ledger.rounds).toHaveLength(0);
+    expect(ledger.failures).toHaveLength(1);
+    expect(ledger.failures[0].routing).toBeDefined();
+  });
+
+  test("the round after a committed round whose Markdown write failed is not a retry", () => {
+    const {repository} = createReviewRepository();
+    const item = "markdown-fault-next-round";
+    const dataRepo = createReviewDataRepo(5);
+    const finding = JSON.stringify([fakeFinding()]);
+    const faulted = runStartWithWriteFault(repository, dataRepo, item, "markdown", {FAKE_FINDINGS_JSON: finding});
+    expect(faulted.faultFired).toBe(true);
+    expect(readLedgerJson(repository, item).rounds).toHaveLength(1);
+    expect(runDisposition(repository, item, "E1-R1-F1", "rejected", "The lock is released by the OS on crash").status).toBe(0);
+
+    const next = runStart(repository, dataRepo, item);
+    expect(next.status).toBe(0);
+    const ledger = readLedgerJson(repository, item);
+    expect(ledger.failures ?? []).toHaveLength(0);
+    expect(ledger.rounds).toHaveLength(2);
+    expect(ledger.rounds[1].routing?.retryOf).toBeUndefined();
+  });
+});
