@@ -1,6 +1,6 @@
 // The fixed texts of central dispatch: thread titles, the messages it sends to a thread, and
 // the log lines and next-step it writes on an item. No model writes any of them.
-import type { DispatchKind } from "./dispatch-state.ts";
+import type { ItemKind } from "./dispatch-state.ts";
 
 /** Every claim log line contains this, so the observer can tell the claim from the lines a
  * dispatched thread writes. */
@@ -12,6 +12,11 @@ export function claimTag(token: string): string {
 
 export function threadTitle(itemTitle: string, token: string): string {
   return `${itemTitle} ${claimTag(token)}`;
+}
+
+/** A hunt thread's title: no item to name, so the project, then the claim tag. */
+export function huntThreadTitle(project: string, token: string): string {
+  return `Hunt ${project} ${claimTag(token)}`;
 }
 
 export function claimLog(date: string, host: string, lane: string, token: string): string {
@@ -50,7 +55,7 @@ export function handshakeMessage(token: string): string {
   ].join("\n");
 }
 
-const KIND_TEXT: Record<DispatchKind, string> = {
+const KIND_TEXT: Record<ItemKind, string> = {
   verify: "verify the merged item (loops-pickup, Verify an integrated item)",
   merge: "merge the implemented item as the project's merge policy allows (the loops-pickup integration reference)",
   build: "work the item: spec drafting when it has no concrete spec, otherwise implementation (loops-pickup steps 4 and 5)",
@@ -59,7 +64,7 @@ const KIND_TEXT: Record<DispatchKind, string> = {
 export interface WorkMessageInput {
   slug: string;
   title: string;
-  kind: DispatchKind;
+  kind: ItemKind;
   host: string;
   lane: string;
   token: string;
@@ -72,6 +77,25 @@ export function workMessage(input: WorkMessageInput): string {
     `Host: ${input.host}. Lane: ${input.lane}. Claim token: ${input.token}.`,
     "The claim is already made and pushed; do not claim it again.",
     'Follow the "Dispatched item" section of the loops-pickup skill: pull the data repo your configuration names, re-read the item, and stop without working unless its newest dispatch log line carries your claim token.',
+  ].join("\n");
+}
+
+export interface HuntWorkMessageInput {
+  project: string;
+  /** The permanent slot reserved for this firing. */
+  slot: string;
+  host: string;
+  lane: string;
+  token: string;
+}
+
+export function huntWorkMessage(input: HuntWorkMessageInput): string {
+  return [
+    `Central dispatch started this thread for the scheduled bug hunt in the project ${input.project}.`,
+    `Run /loops-hunt ${input.project} (the loops-hunt skill) for one firing.`,
+    `Host: ${input.host}. Lane: ${input.lane}. Dispatch token: ${input.token}.`,
+    `Work in the permanent slot ${input.slot}: central dispatch reserved it for this firing. Use no other checkout.`,
+    "No board item is claimed for this run; do not claim one. Write the dispatch token in the firing row of the project's hunt ledger.",
   ].join("\n");
 }
 

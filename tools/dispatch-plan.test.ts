@@ -2,9 +2,11 @@ import { describe, expect, test } from "bun:test";
 import type { LoopsConfig } from "./config.ts";
 import { validateDispatchConfig } from "./dispatch-config.ts";
 import {
+  decideHuntObservation,
   decideJobObservation,
   decideObservation,
   eligibility,
+  huntStartProblem,
   LEGACY_PARK_REASON,
   planDispatch,
   type JobObserveInput,
@@ -12,7 +14,9 @@ import {
   type PlanContext,
   type WorkerView,
 } from "./dispatch-plan.ts";
-import { defaultControl, emptyState, type DispatchEntry, type DispatchState } from "./dispatch-state.ts";
+import { defaultControl, emptyState, huntSlug, type DispatchEntry, type DispatchState } from "./dispatch-state.ts";
+import { validateHuntConfig } from "./hunt/hunt-config.ts";
+import { emptyHuntState, type HuntState } from "./hunt/hunt-state.ts";
 import { parseItemFileText } from "./parse.ts";
 import { buildUniverse } from "./readiness.ts";
 import { TEST_IDENTITIES } from "./test-identities.ts";
@@ -103,6 +107,8 @@ function context(items: ItemFile[], overrides: Partial<PlanContext> = {}): PlanC
     checkout: () => true,
     stoppedAsks: 0,
     t3Project: () => "known",
+    huntState: () => null,
+    integrationHead: () => null,
     ...overrides,
   };
 }
@@ -132,7 +138,7 @@ function entry(slug: string, fields: Partial<DispatchEntry> = {}): DispatchEntry
 }
 
 function summary(plan: ReturnType<typeof planDispatch>) {
-  return plan.rows.map((row) => [row.item.slug, row.kind ?? "-", row.worker ?? "-", row.start ? "start" : row.reason]);
+  return plan.rows.map((row) => [row.slug, row.kind ?? "-", row.worker ?? "-", row.start ? "start" : row.reason]);
 }
 
 describe("eligibility", () => {
@@ -223,7 +229,7 @@ describe("planDispatch", () => {
       ],
     });
     const plan = planDispatch(context([item("b", { state: "idea" }), item("v")], { config: cfg }));
-    expect(plan.rows.map((row) => [row.item.slug, row.worker, row.executor?.type, row.lane])).toEqual([
+    expect(plan.rows.map((row) => [row.slug, row.worker, row.executor?.type, row.lane])).toEqual([
       ["v", "worker-a", "codex-cli", "codex"],
       ["b", "worker-b", "t3", "claude"],
     ]);
@@ -321,6 +327,215 @@ describe("planDispatch", () => {
     const ctx = context(items, { config: config({ ownerBackpressure: 2 }), stoppedAsks: 3 });
     expect(summary(planDispatch(ctx)).map((row) => row[3])).toEqual(["start", "owner backpressure (3 open stopped asks > 2)", "owner backpressure (3 open stopped asks > 2)"]);
     expect(summary(planDispatch({ ...ctx, stoppedAsks: 2 })).map((row) => row[3])).toEqual(["start", "start", "start"]);
+  });
+});
+
+describe("hunt candidates", () => {
+  const HUNT = huntSlug(HOUSEHOLD);
+  const huntConfig = (block: Record<string, unknown> = {}, dispatch: Record<string, unknown> = {}, extra: Partial<LoopsConfig> = {}): LoopsConfig =>
+    config(
+      {
+        lanes: [
+          { name: "claude", provider: "provider-a", model: "model-a" },
+          { name: "hunter", provider: "provider-h", model: "model-h" },
+        ],
+        workers: [{ host: "worker-a", ssh: "a@a", slots: 3, kinds: ["build", "verify", "merge", "hunt"] }],
+        ...dispatch,
+      },
+      {
+        hunt: validateHuntConfig({ [HOUSEHOLD]: { enabled: true, everyHours: 5, lane: "hunter", issues: { github: "org/household-app" }, ...block } }, [HOUSEHOLD, DAYBOOK, WORKBOARD, RELAY]),
+        ...extra,
+      },
+    );
+  const huntState = (fields: Partial<HuntState> = {}): HuntState => ({ ...emptyHuntState("c-mark"), ...fields });
+  const started = (hoursAgo: number): DispatchState => ({
+    ...emptyState(),
+    hunts: { [HOUSEHOLD]: { lastStartAt: new Date(NOW.getTime() - hoursAgo * 3_600_000).toISOString() } },
+  });
+  const huntContext = (overrides: Partial<PlanContext> = {}, items: ItemFile[] = []) =>
+    context(items, {
+      config: huntConfig(),
+      huntState: (project) => (project === HOUSEHOLD ? huntState() : null),
+      slotRoom: (w: string, _p: string, tool: string) => ({ applies: true, idle: 1, first: `/work/household-app/.worktrees/${w}-${tool}-1` }),
+      ...overrides,
+    });
+  /** The hunt row of a plan, from the candidates or the ineligible list. */
+  const hunt = (ctx: PlanContext) => {
+    const plan = planDispatch(ctx);
+    const row = [...plan.rows, ...plan.ineligible].find((r) => r.slug === HUNT);
+    return row && { kind: row.kind, lane: row.lane, worker: row.worker ?? "-", start: row.start, reason: row.reason, item: row.item };
+  };
+
+  test("a never started hunt is due and starts on its lane with no item", () => {
+    expect(hunt(huntContext())).toEqual({ kind: "hunt", lane: "hunter", worker: "worker-a", start: true, reason: "", item: undefined });
+    expect(planDispatch(huntContext()).rows[0]!.executor).toEqual({ type: "t3", lane: "hunter" });
+    // The start names the concrete slot it reserves: the worker's first idle slot of the lane.
+    expect(planDispatch(huntContext()).rows[0]!.checkout).toBe("/work/household-app/.worktrees/worker-a-hunter-1");
+  });
+
+  test("not due before everyHours have passed since the last start; due after", () => {
+    expect(hunt(huntContext({ state: started(2) }))).toMatchObject({ start: false, reason: "not due until 2026-11-22T15:00:00.000Z (every 5h)" });
+    expect(hunt(huntContext({ state: started(5) }))).toMatchObject({ start: true });
+  });
+
+  test("backs off after empty firings, and resets when the integration branch moved", () => {
+    const streak = (emptyStreak: number) => () => huntState({ emptyStreak, lastFiring: { at: "2026-11-22T00:00:00Z", commit: "c-fired" } });
+    // Five empty firings in a row: 5 doubled twice is 20 hours.
+    const backingOff = { huntState: streak(5), state: started(10), integrationHead: () => "c-fired" };
+    expect(hunt(huntContext(backingOff))).toMatchObject({ start: false, reason: "backing off until 2026-11-22T22:00:00.000Z (every 20h after 5 empty firings in a row)" });
+    expect(hunt(huntContext({ ...backingOff, state: started(20) }))).toMatchObject({ start: true });
+    expect(hunt(huntContext({ ...backingOff, integrationHead: () => "c-newer" }))).toMatchObject({ start: true });
+    // An unreadable head counts as unmoved, and the reason says so.
+    expect(hunt(huntContext({ ...backingOff, integrationHead: () => null }))?.reason).toBe(
+      "backing off until 2026-11-22T22:00:00.000Z (every 20h after 5 empty firings in a row; the integration branch head could not be read)",
+    );
+    // Three empty firings are still the normal interval, and the head is not asked for.
+    let asked = 0;
+    expect(hunt(huntContext({ huntState: streak(3), state: started(5), integrationHead: () => (asked++, "c-fired") }))).toMatchObject({ start: true });
+    expect(asked).toBe(0);
+  });
+
+  test.each([
+    ["enabled false", { config: huntConfig({ enabled: false }) }, "enabled: false"],
+    ["no state file", { huntState: () => null }, `hunt not set up (no hunt/${HOUSEHOLD}.json)`],
+    ["a malformed state file", { huntState: () => { throw new Error("hunt/x.json is not a version 1 hunt state file"); } }, "hunt state unreadable: hunt/x.json is not a version 1 hunt state file"],
+    ["a project paused", { control: { paused: false, pausedProjects: [HOUSEHOLD], note: "" } }, "project paused"],
+    ["an excluded project", { config: huntConfig({}, { excludeProjects: [HOUSEHOLD] }) }, "project excluded"],
+    ["a lane that is not configured", { config: huntConfig({ lane: "codex" }) }, "lane codex is not a configured dispatch lane"],
+    ["dispatch paused", { control: { paused: true, pausedProjects: [], note: "travel" } }, "central dispatch paused: travel"],
+    ["a worker that does not list hunt", { config: huntConfig({}, { workers: [{ host: "worker-a", ssh: "a@a", slots: 3 }] }) }, "no worker: worker-a: takes no hunt"],
+    ["owner backpressure", { config: huntConfig({}, { ownerBackpressure: 0 }), stoppedAsks: 1 }, "owner backpressure (1 open stopped asks > 0)"],
+    ["no idle slot for the lane", { slotRoom: () => ({ applies: true, idle: 0 }) }, "no worker: worker-a: no idle hunter slot"],
+    ["no permanent slots for the lane", { slotRoom: () => ({ applies: false, idle: 0 }) }, `no worker: worker-a: no permanent hunter slots for ${HOUSEHOLD}`],
+    ["a lane shared with a build", { config: huntConfig({ lane: "claude" }) }, "lane claude is shared with build; a hunt needs a lane of its own"],
+    [
+      "a lane whose slots Codex CLI jobs use",
+      { config: huntConfig({ lane: "codex" }, { lanes: [{ name: "claude", provider: "p", model: "m" }, { name: "codex", provider: "p", model: "m" }] }) },
+      "lane codex is shared with verify, merge; a hunt needs a lane of its own",
+    ],
+    ["a slot report that names no idle slot", { slotRoom: () => ({ applies: true, idle: 1 }) }, "no worker: worker-a: the slot report names no idle hunter slot (update DCL on the worker)"],
+    ["T3 Code without the project", { t3Project: () => "unknown" as const }, `no worker: worker-a: T3 Code does not know ${HOUSEHOLD}`],
+  ])("skips with %s", (_name, overrides, reason) => {
+    expect(hunt(huntContext(overrides as Partial<PlanContext>))).toMatchObject({ kind: "hunt", start: false, reason });
+  });
+
+  test("a hunt that has not had its work is authorized only on its current lane, route and checkout", () => {
+    const cfg = huntConfig();
+    const route = { host: "worker-a", ssh: "a@a", t3Bin: "t3", codexBin: "codex" };
+    const pending = entry(HUNT, { kind: "hunt", phase: "started", lane: "hunter", route, threadProject: "/work/household-app", claimState: "" });
+    const control = defaultControl();
+    expect(huntStartProblem(pending, cfg, control)).toBeNull();
+    // The hunt moved to another lane that is still configured.
+    const moved = huntConfig({}, { lanes: [...cfg.dispatch!.lanes, { name: "seeker", provider: "p", model: "m" }] });
+    moved.hunt![HOUSEHOLD]!.lane = "seeker";
+    expect(huntStartProblem(pending, moved, control)).toBe("the hunt now runs on lane seeker, not hunter");
+    // Its lane became an executor's lane.
+    const shared = huntConfig({}, { executors: { build: { type: "t3", lane: "hunter" }, verify: { type: "codex-cli", model: "m" }, merge: { type: "codex-cli", model: "m" } } });
+    expect(huntStartProblem(pending, shared, control)).toBe("lane hunter is shared with build; a hunt needs a lane of its own");
+    // The worker is now reached another way.
+    const rerouted = huntConfig({}, { workers: [{ host: "worker-a", ssh: "a@other", slots: 3, kinds: ["hunt"] }] });
+    expect(huntStartProblem(pending, rerouted, control)).toBe("worker worker-a is now reached another way than when the thread was started");
+    // The project's checkout moved.
+    const relocated = { ...cfg, projects: { ...cfg.projects, [HOUSEHOLD]: { repo: "/srv/household-app" } } };
+    expect(huntStartProblem(pending, relocated, control)).toBe(`${HOUSEHOLD} is now at /srv/household-app, not /work/household-app`);
+  });
+
+  test("the slot of a hunt start is asked for as a hunt's", () => {
+    const asked: string[] = [];
+    planDispatch(huntContext({ slotRoom: (w, _p, tool, purpose) => (asked.push(`${tool}:${purpose}`), { applies: true, idle: 1, first: `/x/${w}-${tool}-1` }) }));
+    expect(asked).toEqual(["hunter:hunt"]);
+  });
+
+  test("one hunt per project at a time", () => {
+    const running: DispatchState = { ...emptyState(), entries: [entry(HUNT, { kind: "hunt", token: "d-0000000a", claimState: "", replaced: {}, wrote: {}, claimed: {} })] };
+    expect(hunt(huntContext({ state: running }))).toMatchObject({ start: false, reason: "a hunt is already running (dispatch d-0000000a)" });
+  });
+
+  test("a refused hunt section is reported once and starts nothing", () => {
+    const cfg = { ...huntConfig(), hunt: undefined, huntError: "hunt.x: bad" };
+    const plan = planDispatch(huntContext({ config: cfg }));
+    expect(plan.rows).toEqual([]);
+    expect(plan.ineligible.map((row) => [row.slug, row.kind, row.reason])).toEqual([["hunt", "hunt", "hunt section refused: hunt.x: bad"]]);
+  });
+
+  test("orders verify, merge, hunt, build within a project, and the hunt takes a worker slot", () => {
+    const items = [
+      item("b", { state: "idea" }),
+      item("s", { state: "spec-filed" }),
+      Object.assign(item("m", { state: "implemented" }), { execution: { host: "worker-a" } }),
+      item("v"),
+    ];
+    const cfg = huntConfig({}, { workers: [{ host: "worker-a", ssh: "a@a", slots: 4, kinds: ["build", "verify", "merge", "hunt"] }] });
+    expect(summary(planDispatch(huntContext({ config: cfg }, items)))).toEqual([
+      ["v", "verify", "worker-a", "start"],
+      ["m", "merge", "worker-a", "start"],
+      [HUNT, "hunt", "worker-a", "start"],
+      ["s", "build", "worker-a", "start"],
+      ["b", "build", "-", "no worker: worker-a: no free slot (4 of 4)"],
+    ]);
+    // A running hunt holds a worker slot, never a slot of a build's lane.
+    const running: DispatchState = { ...emptyState(), entries: [entry(HUNT, { kind: "hunt", lane: "hunter", claimState: "" })] };
+    expect(summary(planDispatch(huntContext({ config: cfg, state: running }, [item("b", { state: "idea" })])))).toEqual([["b", "build", "worker-a", "start"]]);
+  });
+
+  test("a configuration without a hunt section plans no hunt and asks for no hunt state", () => {
+    let asked = 0;
+    const plan = planDispatch(context([item("v")], { huntState: () => (asked++, huntState()) }));
+    expect([...plan.rows, ...plan.ineligible].some((row) => row.kind === "hunt")).toBe(false);
+    expect(asked).toBe(0);
+  });
+});
+
+describe("decideHuntObservation", () => {
+  const thread = (status: string, fields: Record<string, unknown> = {}) => ({
+    kind: "thread" as const,
+    thread: { threadId: "mcp:thread-1", title: "Hunt household-app [d-00000001]", status, runtimeMode: "auto", pendingRequestCount: 0, ...fields },
+  });
+  const huntEntry = (fields: Partial<DispatchEntry> = {}) =>
+    entry(huntSlug(HOUSEHOLD), { kind: "hunt", claimState: "", replaced: {}, wrote: {}, claimed: {}, ...fields });
+
+  test("a thread that has not had its work yet gets none once the hunt is no longer authorized", () => {
+    const startedEntry = huntEntry({ phase: "started" });
+    expect(decideHuntObservation({ entry: startedEntry, thread: thread("idle"), mode: "auto", startedThisTick: true, unauthorized: "hunt disabled (enabled: false)" })).toEqual({
+      action: "drop",
+      reason: "hunt disabled (enabled: false); the work was not sent",
+    });
+    // A running hunt is observed as before.
+    expect(decideHuntObservation({ entry: huntEntry(), thread: thread("running"), mode: "auto", unauthorized: "central dispatch paused" }).action).toBe("keep");
+  });
+
+  test("a hunt's work goes out only in the tick that started its thread", () => {
+    const later = "the thread did not get its work in the tick that started it";
+    for (const phase of ["starting", "started"] as const) {
+      const pending = huntEntry({ phase, threadId: phase === "started" ? "mcp:thread-1" : undefined });
+      const found = phase === "starting" ? { kind: "found-by-token" as const, thread: thread("idle").thread } : thread("idle");
+      expect(decideHuntObservation({ entry: pending, thread: found, mode: "auto" })).toEqual({ action: "release", reason: later });
+    }
+    expect(decideHuntObservation({ entry: huntEntry({ phase: "started" }), thread: thread("idle"), mode: "auto", startedThisTick: true })).toEqual({ action: "send-work" });
+  });
+
+  test("work is sent at most once: an entry that may have had it is kept while working, else dropped", () => {
+    const sending = huntEntry({ phase: "sending" });
+    expect(decideHuntObservation({ entry: sending, thread: thread("running"), mode: "auto" })).toEqual({ action: "keep", note: "running" });
+    expect(decideHuntObservation({ entry: sending, thread: thread("idle"), mode: "auto" })).toEqual({ action: "drop", reason: "the hunt thread ended" });
+    expect(decideHuntObservation({ entry: sending, thread: { kind: "unknown-thread" }, mode: "auto" }).action).toBe("drop");
+  });
+
+  test("in the tick that started it: send the work after the mode check, end an entry never started", () => {
+    const startedEntry = huntEntry({ phase: "started" });
+    const now = { mode: "auto", startedThisTick: true };
+    expect(decideHuntObservation({ entry: startedEntry, thread: thread("idle"), ...now })).toEqual({ action: "send-work" });
+    expect(decideHuntObservation({ entry: startedEntry, thread: thread("idle", { runtimeMode: "full-access" }), ...now })).toEqual({ action: "mode-mismatch", found: "full-access" });
+    expect(decideHuntObservation({ entry: startedEntry, thread: { kind: "unknown-thread" }, ...now })).toEqual({ action: "release", reason: "the thread was never started" });
+  });
+
+  test("running: kept while alive, dropped once ended, never resumed or parked", () => {
+    const running = huntEntry();
+    expect(decideHuntObservation({ entry: running, thread: thread("running"), mode: "auto" })).toEqual({ action: "keep", note: "running" });
+    expect(decideHuntObservation({ entry: running, thread: thread("completed", { pendingRequestCount: 1 }), mode: "auto" })).toEqual({ action: "keep", note: "waiting for the owner" });
+    expect(decideHuntObservation({ entry: running, thread: thread("completed"), mode: "auto" })).toEqual({ action: "drop", reason: "the hunt thread ended" });
+    expect(decideHuntObservation({ entry: running, thread: { kind: "unknown-thread" }, mode: "auto" })).toEqual({ action: "drop", reason: "T3 Code no longer knows the hunt thread" });
+    expect(decideHuntObservation({ entry: running, thread: { kind: "unreachable" }, mode: "auto" }).action).toBe("unreachable");
   });
 });
 

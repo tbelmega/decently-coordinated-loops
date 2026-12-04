@@ -35,6 +35,8 @@ import {
   claimLog,
   claimTag,
   handshakeMessage,
+  huntThreadTitle,
+  huntWorkMessage,
   parkLog,
   parkNextStep,
   releaseLog,
@@ -44,8 +46,10 @@ import {
   type ParkedJob,
 } from "./dispatch-messages.ts";
 import {
+  decideHuntObservation,
   decideJobObservation,
   decideObservation,
+  huntStartProblem,
   mergeCheckout,
   planDispatch,
   workerEntries,
@@ -71,8 +75,9 @@ import {
   type DispatchEntry,
   type DispatchState,
 } from "./dispatch-state.ts";
+import { readHuntState } from "./hunt/hunt-state.ts";
 import { remoteT3Starter, t3Starter, type ThreadStarter } from "./dispatch-t3.ts";
-import { checkoutExists, codexJobs, probeWorker, remoteSlotRoom, type JobObservation } from "./dispatch-workers.ts";
+import { checkoutExists, codexJobs, probeWorker, remoteIntegrationHead, remoteSlotRoom, type JobObservation } from "./dispatch-workers.ts";
 import { formatSnapshotDate } from "./date.ts";
 import { acquireLock, refreshLock, releaseOwnLock } from "./lock.ts";
 import { isOpen, parseOutbox } from "./outbox.ts";
@@ -316,17 +321,38 @@ function buildContext(session: Session, workers: Workers, state: DispatchState, 
       if (listed.ok) return "known";
       return listed.failure === "unknown-project" ? "unknown" : "unreachable";
     },
-    slotRoom(host, project, tool): SlotRoom {
+    slotRoom(host, project, tool, purpose): SlotRoom {
       const repo = repoOf(session.config, project);
       if (!repo) return { applies: false, idle: 0 };
       const claims = board.items
         .filter((item) => item.project === project)
         .map((item) => ({ slug: item.slug, state: item.state, host: item.execution?.host, worktree: item.execution?.worktree }));
-      const room = remoteSlotRoom(session.remote, routeOf(host), { repo, tool, integrationBranch: integrationBranchOf(session.config, project), claims });
-      return room.ok ? { applies: room.applies, idle: room.idle } : { applies: true, idle: 0, error: room.detail };
+      const room = remoteSlotRoom(session.remote, routeOf(host), { repo, tool, integrationBranch: integrationBranchOf(session.config, project), claims, purpose });
+      if (!room.ok) return { applies: true, idle: 0, error: room.detail };
+      return room.first === undefined ? { applies: room.applies, idle: room.idle } : { applies: room.applies, idle: room.idle, first: room.first };
     },
     checkout: (host, path) => checkoutExists(session.remote, routeOf(host), path),
     stoppedAsks: stoppedAsks(deps.root, board.universe),
+    huntState: (project) => readHuntState(deps.root, project),
+    // The control host's checkout first; else the first answering worker that has the
+    // project, read-only over the route its probe used.
+    integrationHead(project) {
+      const branch = integrationBranchOf(session.config, project);
+      const local = localRepo(session.config, project, deps.home);
+      if (local && existsSync(local)) {
+        const listed = git(local, ["ls-remote", "origin", `refs/heads/${branch}`]);
+        const head = listed.ok ? listed.out.split(/\s/)[0] : "";
+        if (head) return head;
+      }
+      const repo = repoOf(session.config, project);
+      if (!repo) return null;
+      for (const p of probed) {
+        if (!p.view.probe?.repos.has(project)) continue;
+        const head = remoteIntegrationHead(session.remote, p.route, repo, branch);
+        if (head) return head;
+      }
+      return null;
+    },
   };
 }
 
@@ -386,7 +412,26 @@ function peekJob(session: Session, entry: DispatchEntry): JobObservation {
   return codexJobs(session.remote, entry.route!).show(entry.token);
 }
 
-function decide(session: Session, entry: DispatchEntry, readOnly = false): ObserveDecision {
+/** Why a hunt entry that has not had its work must not get it now, from the configuration and
+ * the control file as they are now. */
+function huntUnauthorized(session: Session, entry: DispatchEntry): string | null {
+  let control: DispatchControl;
+  try {
+    control = readControl(session.deps.root);
+  } catch (error) {
+    return `${CONTROL_FILE} unreadable: ${(error as Error).message}`;
+  }
+  return huntStartProblem(entry, session.config, control);
+}
+
+/** `startedThisTick`: the hunt entry's thread was started by the tick deciding now. */
+function decide(session: Session, entry: DispatchEntry, readOnly = false, startedThisTick = false): ObserveDecision {
+  // A hunt claims no item, so no item file is read for it.
+  if (entry.kind === "hunt") {
+    const unsent = startedThisTick && (entry.phase === "starting" || entry.phase === "started");
+    const thread = observeThread(session, entry);
+    return decideHuntObservation({ entry, thread, mode: session.dispatch.t3.mode, startedThisTick, unauthorized: unsent ? huntUnauthorized(session, entry) : null });
+  }
   const item = observeItem(session.deps.root, entry.slug);
   if (entry.executor === "codex-cli") {
     const job = readOnly ? peekJob(session, entry) : observeJob(session, entry);
@@ -541,10 +586,10 @@ export function runPlan(deps: RunDeps, opts: { host?: string }): number {
     if (row.start) {
       starts++;
       const passed = row.passed?.length ? ` passed=${row.passed.join("; ")}` : "";
-      deps.out(`START ${row.item.slug} kind=${row.kind} project=${row.item.project} worker=${row.worker} executor=${row.executor!.type} lane=${row.lane}${passed}`);
-    } else deps.out(`SKIP ${row.item.slug} kind=${row.kind} project=${row.item.project} reason=${row.reason}`);
+      deps.out(`START ${row.slug} kind=${row.kind} project=${row.project} worker=${row.worker} executor=${row.executor!.type} lane=${row.lane}${passed}`);
+    } else deps.out(`SKIP ${row.slug} kind=${row.kind} project=${row.project}${huntLane(row)} reason=${row.reason}`);
   }
-  for (const row of plan.ineligible) deps.out(`INELIGIBLE ${row.item.slug} project=${row.item.project} reason=${row.reason}`);
+  for (const row of plan.ineligible) deps.out(`INELIGIBLE ${row.slug}${row.kind === "hunt" ? " kind=hunt" : ""} project=${row.project}${huntLane(row)} reason=${row.reason}`);
   for (const bad of ctx.board.unparseable) deps.out(`INELIGIBLE ${bad.path} reason=unparseable: ${bad.reason}`);
   deps.out(`STARTS=${starts}`);
   return 0;
@@ -552,11 +597,18 @@ export function runPlan(deps: RunDeps, opts: { host?: string }): number {
 
 type Rows = ReturnType<typeof planDispatch>["rows"];
 
+/** The lane of a hunt row that does not start, which the item rows leave out. */
+function huntLane(row: Rows[number]): string {
+  return row.kind === "hunt" && row.lane ? ` lane=${row.lane}` : "";
+}
+
 class Tick {
   private exitCode = 0;
   private stopReason: string | null = null;
   /** Items this tick already tried to claim, so a claim that turns out wrong is not retried. */
   private readonly attempted = new Set<string>();
+  /** Tokens of the hunts this tick started: the only hunts it may send work to. */
+  private readonly huntsStarted = new Set<string>();
   readonly workers: Workers;
 
   constructor(
@@ -659,8 +711,14 @@ class Tick {
     return files;
   }
 
-  /** Restores each field the claim wrote, where it still holds that value. */
+  /** Restores each field the claim wrote, where it still holds that value. A hunt claimed no
+   * item, so its entry is only dropped. */
   release(entry: DispatchEntry, reason: string): void {
+    if (entry.kind === "hunt") {
+      this.deps.out(`END ${entry.slug} (${reason}); a hunt claims no item`);
+      this.dropEntry(entry);
+      return;
+    }
     const path = itemPath(entry.slug);
     const outcome = boardWrite(
       this.deps.root,
@@ -683,6 +741,10 @@ class Tick {
   }
 
   park(entry: DispatchEntry, reason: string): void {
+    if (entry.kind === "hunt") {
+      this.release(entry, reason);
+      return;
+    }
     const path = itemPath(entry.slug);
     const previous = entry.replaced.state ?? entry.claimState;
     const outcome = boardWrite(
@@ -729,7 +791,9 @@ class Tick {
   }
 
   private workText(entry: DispatchEntry): string {
-    return workMessage({ slug: entry.slug, title: entry.title, kind: entry.kind, host: entry.worker ?? this.dispatch.host, lane: entry.lane, token: entry.token });
+    const host = entry.worker ?? this.dispatch.host;
+    if (entry.kind === "hunt") return huntWorkMessage({ project: entry.project, slot: entry.slot ?? "-", host, lane: entry.lane, token: entry.token });
+    return workMessage({ slug: entry.slug, title: entry.title, kind: entry.kind, host, lane: entry.lane, token: entry.token });
   }
 
   /** A worker that stops answering keeps what it holds and gets nothing new in this tick. */
@@ -742,6 +806,12 @@ class Tick {
 
   /** The configured mode is checked by the caller on a fresh read of the thread. */
   private sendWork(entry: DispatchEntry): void {
+    // A hunt's work goes out at most once: once this phase is saved it is never sent again,
+    // so a send whose answer is lost cannot start a second firing.
+    if (entry.kind === "hunt") {
+      entry.phase = "sending";
+      this.save();
+    }
     const sent = starterFor(this.session, entry).send(entry.threadId!, this.workText(entry));
     if (sent.ok) {
       entry.phase = "running";
@@ -749,7 +819,7 @@ class Tick {
       this.deps.out(`RUNNING ${entry.slug} thread=${entry.threadId}`);
       return;
     }
-    this.deps.out(`SEND ${entry.slug} failed: ${sent.detail} (retried next tick)`);
+    this.deps.out(`SEND ${entry.slug} failed: ${sent.detail} (${entry.kind === "hunt" ? "not retried; the hunt ends unless its thread is working" : "retried next tick"})`);
     if (sent.failure === "unreachable") this.unreachable(entry, "T3 Code does not answer");
   }
 
@@ -797,13 +867,17 @@ class Tick {
   /** Observes one entry and acts on it. */
   observe(entry: DispatchEntry): void {
     let refreshed = false;
+    const hunt = entry.kind === "hunt";
     for (let step = 0; step < 4; step++) {
-      const decision = decide(this.session, entry);
-      if ((decision.action === "park" || decision.action === "resume" || decision.action === "mode-mismatch") && !refreshed) {
+      const decision = decide(this.session, entry, false, this.huntsStarted.has(entry.token));
+      const refreshFirst = decision.action === "park" || decision.action === "resume" || decision.action === "mode-mismatch" || (hunt && decision.action === "send-work");
+      if (refreshFirst && !refreshed) {
         refreshed = true;
         if (!this.refresh(entry)) return;
         // The fetched configuration decides too: a disable or a pause published meanwhile wins.
-        if (!this.reload() || readControl(this.deps.root).paused) return;
+        // A hunt decides again against it (huntStartProblem), so its entry ends with the reason.
+        if (!this.reload()) return;
+        if (!hunt && readControl(this.deps.root).paused) return;
         continue;
       }
       this.deps.out(`OBSERVE ${entry.slug} ${describe(decision)}`);
@@ -857,9 +931,10 @@ class Tick {
     const control = readControl(this.deps.root);
     if (control.paused) return false;
     const rows = this.plan(control);
-    const row = rows.find((r) => r.start && !this.attempted.has(r.item.slug));
+    const row = rows.find((r) => r.start && !this.attempted.has(r.slug));
     if (!row) return false;
-    this.attempted.add(row.item.slug);
+    this.attempted.add(row.slug);
+    if (!row.item) return this.startHunt(row);
     const worker = this.dispatch.workers.find((w) => w.host === row.worker)!;
     const token = (this.deps.token ?? newToken)();
     const entry: DispatchEntry = {
@@ -907,6 +982,44 @@ class Tick {
     return this.stopReason === null;
   }
 
+  /** Starts a project's scheduled hunt: no board item is claimed or written. The start time
+   * is saved before the thread is launched, so a crash in between waits out the interval
+   * instead of starting again on the next tick. */
+  private startHunt(row: Rows[number]): boolean {
+    const worker = this.dispatch.workers.find((w) => w.host === row.worker)!;
+    const token = (this.deps.token ?? newToken)();
+    const now = this.deps.now().toISOString();
+    const entry: DispatchEntry = {
+      slug: row.slug,
+      project: row.project,
+      kind: "hunt",
+      lane: row.lane!,
+      token,
+      worker: worker.host,
+      executor: "t3",
+      route: routeFor(worker, this.dispatch),
+      threadProject: repoOf(this.session.config, row.project)!,
+      slot: row.checkout!,
+      phase: "starting",
+      title: huntThreadTitle(row.project, token),
+      claimedAt: now,
+      claimState: "",
+      replaced: {},
+      wrote: {},
+      claimed: {},
+      startAttempted: false,
+      resumes: 0,
+      sendFailures: 0,
+    };
+    this.state.hunts = { ...this.state.hunts, [row.project]: { lastStartAt: now } };
+    this.huntsStarted.add(token);
+    this.state.entries.push(entry);
+    this.save();
+    this.deps.out(`HUNT ${row.project} worker=${worker.host} lane=${entry.lane} slot=${entry.slot} token=${token}`);
+    this.startThread(entry);
+    return this.stopReason === null;
+  }
+
   /** Why the claimed entry must not be started now, or null. */
   private startProblem(entry: DispatchEntry, behind: boolean): string | null {
     if (behind) return "the clone could not be fast-forwarded to the pushed claim";
@@ -923,7 +1036,7 @@ class Tick {
     if (!this.reload()) return null;
     const others: DispatchState = { ...this.state, entries: this.state.entries.filter((e) => e.token !== entry.token) };
     const rows = this.plan(readControl(this.deps.root), others);
-    const row = rows.find((r) => r.item.slug === entry.slug);
+    const row = rows.find((r) => r.slug === entry.slug);
     if (!row?.start || row.worker !== entry.worker || row.kind !== entry.kind || row.lane !== entry.lane) return null;
     const worker = this.dispatch.workers.find((w) => w.host === entry.worker);
     if (!worker || !sameRoute(routeFor(worker, this.dispatch), entry.route!)) return null;
@@ -965,6 +1078,7 @@ class Tick {
   }
 
   private startJob(entry: DispatchEntry): void {
+    if (entry.kind === "hunt") throw new Error("a hunt runs as a T3 thread, never as a Codex job");
     const executor = this.dispatch.executors[entry.kind];
     const model = executor.type === "codex-cli" ? executor.model : "";
     const jobs = codexJobs(this.session.remote, entry.route!);
@@ -997,8 +1111,8 @@ class Tick {
   }
 
   private startThread(entry: DispatchEntry): void {
-    const executor = this.dispatch.executors[entry.kind];
-    const lane = this.dispatch.lanes.find((l) => l.name === (executor.type === "t3" ? executor.lane : entry.lane))!;
+    const executor = entry.kind === "hunt" ? null : this.dispatch.executors[entry.kind];
+    const lane = this.dispatch.lanes.find((l) => l.name === (executor?.type === "t3" ? executor.lane : entry.lane))!;
     const starter = starterFor(this.session, entry);
     entry.startAttempted = true;
     this.save();
@@ -1124,7 +1238,7 @@ export function runTick(deps: RunDeps, opts: { host?: string; init?: boolean }):
       const control = readControl(deps.root);
       if (control.paused) deps.out(`PAUSED=yes${control.note ? ` (${control.note})` : ""}`);
       for (const row of tick.plan(control)) {
-        deps.out(`SKIP ${row.item.slug} kind=${row.kind} project=${row.item.project} reason=${row.start ? "not started in this tick" : row.reason}`);
+        deps.out(`SKIP ${row.slug} kind=${row.kind} project=${row.project}${huntLane(row)} reason=${row.start ? "not started in this tick" : row.reason}`);
       }
     }
     deps.out(`DISPATCHED=${state.entries.length} STARTED_THIS_TICK=${started}`);
@@ -1172,7 +1286,12 @@ function refetchRefusedConfig(deps: RunDeps): LoopsConfig | number {
   }
 }
 
-/** `status`: dispatched items with worker, executor, thread or job, and item state;
+function threadStatus(thread: ThreadObservation): string {
+  if (thread.kind !== "thread" && thread.kind !== "found-by-token") return thread.kind;
+  return `${thread.thread.status}${thread.thread.pendingRequestCount ? " (waiting for the owner)" : ""}`;
+}
+
+/** `status`: dispatched items and running hunts with worker, executor, thread or job, and item state;
  * cooldowns and pause flags. */
 export function runStatus(deps: RunDeps): number {
   if (!deps.config.dispatch) return offLine(deps);
@@ -1193,6 +1312,12 @@ export function runStatus(deps: RunDeps): number {
   deps.out(`STATE=${stored.entries.length} dispatched`);
   legacyLine(deps, stored);
   for (const entry of stored.entries) {
+    if (entry.kind === "hunt") {
+      deps.out(
+        `HUNT ${entry.project} ${where(entry)} lane=${entry.lane} slot=${entry.slot ?? "-"} phase=${entry.phase} thread=${entry.threadId ?? "-"} thread-status=${threadStatus(observeThread(session, entry))} started=${entry.claimedAt} token=${entry.token}`,
+      );
+      continue;
+    }
     const item = observeItem(deps.root, entry.slug);
     const itemState = item.location === "items" ? item.item.state : "not active";
     let run: string;
@@ -1205,12 +1330,7 @@ export function runStatus(deps: RunDeps): number {
       const log = job.kind === "job" ? job.job.log : (entry.jobLog ?? defaultJobLog(entry.token));
       run = `job=${entry.token} job-status=${jobText} job-log=${entry.worker}:${log}`;
     } else {
-      const thread = observeThread(session, entry);
-      const threadText =
-        thread.kind === "thread" || thread.kind === "found-by-token"
-          ? `${thread.thread.status}${thread.thread.pendingRequestCount ? " (waiting for the owner)" : ""}`
-          : thread.kind;
-      run = `thread=${entry.threadId ?? "-"} thread-status=${threadText}`;
+      run = `thread=${entry.threadId ?? "-"} thread-status=${threadStatus(observeThread(session, entry))}`;
     }
     deps.out(`ITEM ${entry.slug} kind=${entry.kind} ${where(entry)} lane=${entry.lane} phase=${entry.phase} ${run} item-state=${itemState} token=${entry.token}`);
   }

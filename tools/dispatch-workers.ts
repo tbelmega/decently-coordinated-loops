@@ -67,6 +67,15 @@ export function checkoutExists(remote: Remote, route: Route, path: string): bool
   return r.stdout.split("\n").includes("checkout");
 }
 
+/** The head commit of `branch` on the origin of the worker's checkout at `repo`, read with
+ * `git ls-remote` (no fetch, nothing written), or null without an answer. */
+export function remoteIntegrationHead(remote: Remote, route: Route, repo: string, branch: string): string | null {
+  const r = remote.run(route, ["git", "-C", repo, "ls-remote", "origin", `refs/heads/${branch}`], { timeoutMs: PROBE_TIMEOUT_MS });
+  if (!r.reached || r.status !== 0) return null;
+  const head = r.stdout.trim().split("\n").pop()?.split(/\s/)[0] ?? "";
+  return /^[0-9a-f]{40,64}$/.test(head) ? head : null;
+}
+
 export type JobObservation =
   | { kind: "job"; job: Extract<JobShow, { found: true }> }
   /** The launcher answered that no job has this token. From `fence`, that is final: the
@@ -155,25 +164,29 @@ export function codexJobs(remote: Remote, route: Route): CodexJobs {
   };
 }
 
-export type RemoteSlotRoom = { ok: true; applies: boolean; idle: number } | { ok: false; detail: string };
+/** `first`: the path of the first idle slot of the tool, absent when there is none or the
+ * worker's launcher predates it. */
+export type RemoteSlotRoom = { ok: true; applies: boolean; idle: number; first?: string } | { ok: false; detail: string };
 
 /** The worker's slot report for one project and tool, read-only on the worker: no fetch, no
  * ref change, new objects in a temporary directory. Claims come from the controller's board. */
 export function remoteSlotRoom(
   remote: Remote,
   route: Route,
-  opts: { repo: string; tool: string; integrationBranch: string; claims: SlotClaim[] },
+  opts: { repo: string; tool: string; integrationBranch: string; claims: SlotClaim[]; purpose?: "item" | "hunt" },
 ): RemoteSlotRoom {
   const r = remote.run(
     route,
-    [...launcher(route), "slots", "--repo", opts.repo, "--host", route.host, "--tool", opts.tool, "--branch", opts.integrationBranch],
+    [...launcher(route), "slots", "--repo", opts.repo, "--host", route.host, "--tool", opts.tool, "--branch", opts.integrationBranch, ...(opts.purpose === "hunt" ? ["--for", "hunt"] : [])],
     { input: JSON.stringify(opts.claims), timeoutMs: SLOTS_TIMEOUT_MS },
   );
   if (!r.reached || r.status !== 0) return { ok: false, detail: r.detail };
   try {
-    const value = JSON.parse(r.stdout.trim().split("\n").pop() ?? "") as { applies?: unknown; idle?: unknown };
+    const value = JSON.parse(r.stdout.trim().split("\n").pop() ?? "") as { applies?: unknown; idle?: unknown; first?: unknown };
     if (typeof value.applies !== "boolean" || typeof value.idle !== "number") return { ok: false, detail: "unreadable slot report" };
-    return { ok: true, applies: value.applies, idle: value.idle };
+    const room: RemoteSlotRoom = { ok: true, applies: value.applies, idle: value.idle };
+    if (typeof value.first === "string" && value.first) room.first = value.first;
+    return room;
   } catch {
     return { ok: false, detail: "unreadable slot report" };
   }

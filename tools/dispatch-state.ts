@@ -10,14 +10,20 @@ import type { ClaimFieldValues } from "./claim.ts";
 import type { ExecutorType } from "./dispatch-config.ts";
 import type { Route } from "./dispatch-remote.ts";
 
-export type DispatchKind = "verify" | "merge" | "build";
+/** The kinds that work a board item. */
+export type ItemKind = "verify" | "merge" | "build";
+
+/** `hunt` starts a scheduled bug hunt (the loops-hunt skill) and claims no board item. */
+export type DispatchKind = ItemKind | "hunt";
 
 /** starting: claimed, the start not confirmed (no thread id, or no launcher answer);
- * started: thread id recorded, work not confirmed sent (T3 only); running: work message
- * sent, or the Codex job confirmed started. */
-export type EntryPhase = "starting" | "started" | "running";
+ * started: thread id recorded, work not confirmed sent (T3 only); sending: a hunt's work
+ * message is being sent and is never sent again, whatever the send's outcome; running: work
+ * message sent, or the Codex job confirmed started. */
+export type EntryPhase = "starting" | "started" | "sending" | "running";
 
 export interface DispatchEntry {
+  /** The item's slug, or `hunt:<project>` for a hunt (see `huntSlug`). */
   slug: string;
   project: string;
   kind: DispatchKind;
@@ -36,6 +42,8 @@ export interface DispatchEntry {
   cwd?: string;
   /** The Codex job's log file on its worker, as the launcher reported it. */
   jobLog?: string;
+  /** The permanent slot a hunt was given at its start; the work message names it. */
+  slot?: string;
   /** The project path a T3 thread was started with, so a lost start is looked up where it
    * was made even after the project's path changes in configuration. */
   threadProject?: string;
@@ -45,7 +53,7 @@ export interface DispatchEntry {
   threadId?: string;
   /** ISO time the claim was made. */
   claimedAt: string;
-  /** The item's state right after the claim. */
+  /** The item's state right after the claim; empty for a hunt, which claims no item. */
   claimState: string;
   /** Values the claim replaced, restored by a release where unchanged since. */
   replaced: ClaimFieldValues;
@@ -68,10 +76,23 @@ export interface DispatchState {
   entries: DispatchEntry[];
   /** Worker host (or, from before workers, lane name) -> ISO time its cooldown ends. */
   cooldowns: Record<string, string>;
+  /** Project -> when dispatch last started its scheduled hunt. Absent in files written before
+   * the hunt kind existed; a project without an entry has never been started. */
+  hunts?: Record<string, HuntStart>;
+}
+
+export interface HuntStart {
+  /** ISO time the start was committed to this file, before the thread was launched. */
+  lastStartAt: string;
 }
 
 export function emptyState(): DispatchState {
   return { version: 1, entries: [], cooldowns: {} };
+}
+
+/** The entry slug of a project's hunt. No item slug contains a colon, so it never names one. */
+export function huntSlug(project: string): string {
+  return `hunt:${project}`;
 }
 
 export const CONTROL_FILE = "dispatch-control.json";
@@ -124,7 +145,9 @@ export function readState(path: string): DispatchState | null {
   if (!existsSync(path)) return null;
   const raw = JSON.parse(readFileSync(path, "utf8")) as DispatchState;
   if (raw.version !== 1 || !Array.isArray(raw.entries)) throw new Error(`${path}: not a dispatch state file`);
-  return { version: 1, entries: raw.entries, cooldowns: raw.cooldowns ?? {} };
+  const state: DispatchState = { version: 1, entries: raw.entries, cooldowns: raw.cooldowns ?? {} };
+  if (raw.hunts !== undefined) state.hunts = raw.hunts;
+  return state;
 }
 
 export function writeState(path: string, state: DispatchState): void {

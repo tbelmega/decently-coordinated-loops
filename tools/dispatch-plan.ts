@@ -1,4 +1,4 @@
-// Pure decisions of central dispatch: which items are eligible and in which order, which
+// Pure decisions of central dispatch: which items and scheduled hunts are eligible and in which order, which
 // worker takes a start (or why none does), and what observing a dispatched thread or job
 // leads to. Everything that needs IO (git history, worker probes, slot reports, T3 Code)
 // comes in through PlanContext, so `plan` and `tick` share one decision path and the tests
@@ -8,8 +8,11 @@ import { activeClaimToken, tokenLogLines } from "./claim.ts";
 import type { LoopsConfig } from "./config.ts";
 import type { DispatchExecutor, DispatchWorker } from "./dispatch-config.ts";
 import { classifyStatus, type ThreadInfo } from "./dispatch-t3.ts";
-import type { DispatchControl, DispatchEntry, DispatchKind, DispatchState } from "./dispatch-state.ts";
+import { routeFor } from "./dispatch-remote.ts";
+import { huntSlug, type DispatchControl, type DispatchEntry, type DispatchKind, type DispatchState } from "./dispatch-state.ts";
 import type { JobObservation, WorkerProbe } from "./dispatch-workers.ts";
+import type { HuntConfig } from "./hunt/hunt-config.ts";
+import { huntIntervalHours, type HuntState } from "./hunt/hunt-state.ts";
 import { resolveReadiness } from "./readiness.ts";
 import { OCCUPYING_STATES } from "./slots.ts";
 import type { ItemFile } from "./types.ts";
@@ -19,6 +22,8 @@ export interface SlotRoom {
   applies: boolean;
   /** Idle slots before subtracting dispatched items that have not recorded a worktree. */
   idle: number;
+  /** The path of the first idle slot of the tool, when the report names one. */
+  first?: string;
   /** Why the slot report could not be read; the worker then takes no build of the project. */
   error?: string;
 }
@@ -33,6 +38,10 @@ export interface WorkerView {
 }
 
 export type T3Answer = "known" | "unknown" | "unreachable";
+
+/** Whose slot report: an item's, or a hunt's, which also counts a slot an interrupted firing
+ * left dirty or unintegrated (each firing resets its slot), never one a board item records. */
+export type SlotPurpose = "item" | "hunt";
 
 export interface PlanContext {
   /** Must carry a `dispatch` section. */
@@ -51,20 +60,32 @@ export interface PlanContext {
   /** Whether T3 Code on the worker knows the project; asked only for T3 starts. */
   t3Project(worker: string, project: string): T3Answer;
   /** The worker's slot report for a project and slot tool; asked only for builds. */
-  slotRoom(worker: string, project: string, tool: string): SlotRoom;
+  slotRoom(worker: string, project: string, tool: string, purpose: SlotPurpose): SlotRoom;
   /** Whether a merge's checkout is a Git work tree on the worker (null: no answer). */
   checkout(worker: string, path: string): boolean | null;
   /** Open stopped asks in the outbox. */
   stoppedAsks: number;
+  /** The project's hunt state file, or null when its hunt was never set up. Throws on a
+   * malformed file. Asked only for projects with a `hunt` block. */
+  huntState(project: string): HuntState | null;
+  /** The head commit of the project's integration branch on its remote, or null when it
+   * cannot be read. Asked only when a hunt is backing off. */
+  integrationHead(project: string): string | null;
 }
 
 export type Eligibility = { kind: DispatchKind } | { skip: string };
 
-const KIND_RANK: Record<string, number> = { verify: 0, merge: 1, "build:spec-filed": 2, "build:idea": 3 };
+const KIND_RANK: Record<string, number> = { verify: 0, merge: 1, hunt: 2, "build:spec-filed": 3, "build:idea": 4 };
 
 /** The slot tool and claim assignee of an executor: the T3 lane, or "codex". */
 export function executorLane(executor: DispatchExecutor): string {
   return executor.type === "t3" ? executor.lane : "codex";
+}
+
+/** The item kinds whose executor uses `lane` as its slot tool: a hunt on that lane would
+ * share their permanent slots. */
+function laneSharers(dispatch: NonNullable<LoopsConfig["dispatch"]>, lane: string): string[] {
+  return (Object.entries(dispatch.executors) as [string, DispatchExecutor][]).filter(([, executor]) => executorLane(executor) === lane).map(([kind]) => kind);
 }
 
 /** The directory a merge runs in: the recorded worktree, else the project's primary checkout
@@ -102,13 +123,19 @@ export function eligibility(item: ItemFile, ctx: PlanContext): Eligibility {
 }
 
 export interface PlanRow {
-  item: ItemFile;
+  /** The board item; absent on a hunt row, which claims none. */
+  item?: ItemFile;
+  /** The item's slug, or `hunt:<project>` for a hunt. */
+  slug: string;
+  project: string;
   kind?: DispatchKind;
   /** The worker a start would use. */
   worker?: string;
   executor?: DispatchExecutor;
   /** The slot tool and assignee a start would use. */
   lane?: string;
+  /** For a hunt start, the permanent slot it is given. */
+  checkout?: string;
   start: boolean;
   /** Why the item does not start; empty when it starts. */
   reason: string;
@@ -118,7 +145,7 @@ export interface PlanRow {
 
 export interface Plan {
   rows: PlanRow[];
-  /** Items with no kind, with their reason, for the `--all` listing. */
+  /** Items with no kind and hunts that are never started as they are now, with their reason. */
   ineligible: PlanRow[];
 }
 
@@ -143,40 +170,144 @@ export function workerEntries(state: DispatchState, host: string): DispatchEntry
 
 /** Why `view` cannot take this start, or null when it can. Cheap checks only; T3 and slot
  * checks follow for the worker chosen. */
-function cheapProblem(view: WorkerView, item: ItemFile, kind: DispatchKind, executor: DispatchExecutor, used: number, ctx: PlanContext): string | null {
+function cheapProblem(view: WorkerView, project: string, kind: DispatchKind, executor: DispatchExecutor, used: number, ctx: PlanContext): string | null {
   const { worker, probe } = view;
   if (!worker.kinds.includes(kind)) return `takes no ${kind}`;
   if (!probe) return "unreachable";
   const until = ctx.state.cooldowns[worker.host];
   if (until && Date.parse(until) > ctx.now.getTime()) return `cooling down until ${until}`;
   if (used >= worker.slots) return `no free slot (${used} of ${worker.slots})`;
-  if (!probe.repos.has(item.project)) return `no ${item.project} repo`;
+  if (!probe.repos.has(project)) return `no ${project} repo`;
   if (executor.type === "codex-cli" && !(probe.launcher && probe.codex)) return `codex-cli not ready (${probe.launcher ? "codex does not answer" : "no job launcher"})`;
   if (executor.type === "t3" && view.t3Down) return "t3 not ready";
   return null;
+}
+
+/** One ordered candidate: a board item, or a project's scheduled hunt. */
+interface Candidate {
+  item?: ItemFile;
+  slug: string;
+  project: string;
+  kind: DispatchKind;
+  executor: DispatchExecutor;
+  /** The ordering key within a project: the kind, a build split by its state. */
+  rankKey: string;
+  updated: string;
+  /** Why a hunt is not due yet; checked after the pause, like an item's quiet period. */
+  wait?: string;
+}
+
+/** When a hunt with this state is next due, or null when it is due now. The interval grows
+ * after empty firings; new commits on the integration branch reset it, and the branch head
+ * is read only when the grown interval is what keeps the hunt waiting. */
+function huntWait(project: string, block: HuntConfig, state: HuntState, ctx: PlanContext): string | null {
+  const lastStart = Date.parse(ctx.state.hunts?.[project]?.lastStartAt ?? "");
+  if (Number.isNaN(lastStart)) return null;
+  const waitedMs = ctx.now.getTime() - lastStart;
+  let hours = huntIntervalHours(block, state.emptyStreak, false);
+  let note = "";
+  if (waitedMs < hours * 3_600_000 && hours > block.everyHours && state.lastFiring) {
+    const head = ctx.integrationHead(project);
+    if (head === null) note = "; the integration branch head could not be read";
+    else if (head !== state.lastFiring.commit) hours = huntIntervalHours(block, state.emptyStreak, true);
+  }
+  if (waitedMs >= hours * 3_600_000) return null;
+  const until = new Date(lastStart + hours * 3_600_000).toISOString();
+  if (hours > block.everyHours) return `backing off until ${until} (every ${hours}h after ${state.emptyStreak} empty firings in a row${note})`;
+  return `not due until ${until} (every ${hours}h)`;
+}
+
+/** The hunt candidates: one per project with a `hunt` block that may start now or later,
+ * and the reasons the others never start as they are. */
+function huntCandidates(ctx: PlanContext): { eligible: Candidate[]; ineligible: PlanRow[] } {
+  const dispatch = ctx.config.dispatch!;
+  const eligible: Candidate[] = [];
+  const ineligible: PlanRow[] = [];
+  if (ctx.config.huntError) {
+    ineligible.push({ slug: "hunt", project: "-", kind: "hunt", start: false, reason: `hunt section refused: ${ctx.config.huntError}` });
+  }
+  for (const [project, block] of Object.entries(ctx.config.hunt ?? {})) {
+    const slug = huntSlug(project);
+    const skip = (reason: string) => ineligible.push({ slug, project, kind: "hunt", lane: block.lane, start: false, reason });
+    if (!block.enabled) {
+      skip("enabled: false");
+      continue;
+    }
+    if (!ctx.config.projects[project]?.repo) {
+      skip("project has no repo in loops.json");
+      continue;
+    }
+    if (dispatch.excludeProjects.includes(project)) {
+      skip("project excluded");
+      continue;
+    }
+    if (ctx.control.pausedProjects.includes(project)) {
+      skip("project paused");
+      continue;
+    }
+    const running = ctx.state.entries.find((entry) => entry.slug === slug);
+    if (running) {
+      skip(`a hunt is already running (dispatch ${running.token})`);
+      continue;
+    }
+    if (!dispatch.lanes.some((lane) => lane.name === block.lane)) {
+      skip(`lane ${block.lane} is not a configured dispatch lane`);
+      continue;
+    }
+    // The hunt's permanent slots are its own only when no item kind runs on its lane; with
+    // one hunt per project at a time, its slot is then never wanted by anything else.
+    const sharing = laneSharers(dispatch, block.lane);
+    if (sharing.length) {
+      skip(`lane ${block.lane} is shared with ${sharing.join(", ")}; a hunt needs a lane of its own`);
+      continue;
+    }
+    let state: HuntState | null;
+    try {
+      state = ctx.huntState(project);
+    } catch (error) {
+      skip(`hunt state unreadable: ${(error as Error).message}`);
+      continue;
+    }
+    if (!state) {
+      skip(`hunt not set up (no hunt/${project}.json)`);
+      continue;
+    }
+    const candidate: Candidate = { slug, project, kind: "hunt", executor: { type: "t3", lane: block.lane }, rankKey: "hunt", updated: "" };
+    const wait = huntWait(project, block, state, ctx);
+    if (wait) candidate.wait = wait;
+    eligible.push(candidate);
+  }
+  return { eligible, ineligible };
 }
 
 /** The ordered candidates with, for each, whether a tick would start it now and where.
  * Starts are simulated in order, so a later row sees the slots used by the rows before it. */
 export function planDispatch(ctx: PlanContext): Plan {
   const dispatch = ctx.config.dispatch!;
-  const eligible: { item: ItemFile; kind: DispatchKind }[] = [];
+  const eligible: Candidate[] = [];
   const ineligible: PlanRow[] = [];
   for (const item of ctx.items) {
     const result = eligibility(item, ctx);
-    if ("kind" in result) eligible.push({ item, kind: result.kind });
-    else ineligible.push({ item, start: false, reason: result.skip });
+    if ("kind" in result) {
+      const rankKey = result.kind === "build" ? `build:${item.state}` : result.kind;
+      const executor = dispatch.executors[result.kind as Exclude<DispatchKind, "hunt">];
+      eligible.push({ item, slug: item.slug, project: item.project, kind: result.kind, executor, rankKey, updated: item.updated });
+    } else ineligible.push({ item, slug: item.slug, project: item.project, start: false, reason: result.skip });
   }
-  const kindKey = (c: { item: ItemFile; kind: DispatchKind }) => (c.kind === "build" ? `build:${c.item.state}` : c.kind);
+  const hunts = huntCandidates(ctx);
+  eligible.push(...hunts.eligible);
+  ineligible.push(...hunts.ineligible);
   eligible.sort(
     (a, b) =>
-      rank(ctx.config.priorityProjects, a.item.project) - rank(ctx.config.priorityProjects, b.item.project) ||
-      KIND_RANK[kindKey(a)]! - KIND_RANK[kindKey(b)]! ||
-      a.item.updated.localeCompare(b.item.updated) ||
-      a.item.slug.localeCompare(b.item.slug),
+      rank(ctx.config.priorityProjects, a.project) - rank(ctx.config.priorityProjects, b.project) ||
+      KIND_RANK[a.rankKey]! - KIND_RANK[b.rankKey]! ||
+      a.updated.localeCompare(b.updated) ||
+      a.slug.localeCompare(b.slug),
   );
 
   const byslug = new Map(ctx.items.map((item) => [item.slug, item]));
+  // A hunt entry has no item, so it always counts as pending: its thread claims a lane slot
+  // that a clean checkout would still report as idle.
   const sim: Simulated[] = ctx.state.entries.flatMap((entry) => {
     if (entry.worker === undefined) return [];
     const current = byslug.get(entry.slug);
@@ -197,22 +328,22 @@ export function planDispatch(ctx: PlanContext): Plan {
     }
     return answer;
   };
-  const slotAnswer = (host: string, project: string, tool: string): SlotRoom => {
-    const key = `${host}\u0000${project}\u0000${tool}`;
+  const slotAnswer = (host: string, project: string, tool: string, purpose: SlotPurpose): SlotRoom => {
+    const key = `${host}\u0000${project}\u0000${tool}\u0000${purpose}`;
     let room = slotCache.get(key);
     if (!room) {
-      room = ctx.slotRoom(host, project, tool);
+      room = ctx.slotRoom(host, project, tool, purpose);
       slotCache.set(key, room);
     }
     return room;
   };
 
-  const rows: PlanRow[] = eligible.map(({ item, kind }) => {
-    const executor = dispatch.executors[kind];
+  const rows: PlanRow[] = eligible.map(({ item, slug, project, kind, executor, wait }) => {
     const lane = executorLane(executor);
-    const skip = (reason: string): PlanRow => ({ item, kind, executor, start: false, reason });
+    const skip = (reason: string): PlanRow => ({ item, slug, project, kind, executor, lane, start: false, reason });
     if (ctx.control.paused) return skip(`central dispatch paused${ctx.control.note ? `: ${ctx.control.note}` : ""}`);
-    if (quietMs > 0) {
+    if (wait) return skip(wait);
+    if (item && quietMs > 0) {
       const last = ctx.lastCommitAt(item.path);
       if (last && ctx.now.getTime() - last.getTime() < quietMs) return skip(`quiet period (last commit ${last.toISOString()})`);
     }
@@ -222,7 +353,7 @@ export function planDispatch(ctx: PlanContext): Plan {
 
     // A merge runs in the checkout it merges (the recorded worktree, else the project's
     // primary checkout there), so only the host that holds it can take it.
-    const checkoutHost = kind === "merge" ? item.execution?.host : undefined;
+    const checkoutHost = kind === "merge" ? item!.execution?.host : undefined;
     if (kind === "merge") {
       if (!checkoutHost) return skip("no recorded checkout host (execution.host) to merge on");
       const holder = ctx.workers.find((view) => view.worker.host === checkoutHost && view.worker.kinds.includes("merge"));
@@ -238,32 +369,39 @@ export function planDispatch(ctx: PlanContext): Plan {
         return;
       }
       const used = sim.filter((s) => s.worker === host).length;
-      const problem = cheapProblem(view, item, kind, executor, used, ctx);
+      const problem = cheapProblem(view, project, kind, executor, used, ctx);
       if (problem) problems.push(`${host}: ${problem}`);
       else candidates.push({ view, free: view.worker.slots - used, order });
     });
     candidates.sort((a, b) => b.free - a.free || a.order - b.order);
 
+    // A build and a hunt each take a permanent slot of their lane in the project; a hunt runs
+    // only where its lane has such slots.
+    const needsSlot = kind === "build" || kind === "hunt";
     // Every candidate is checked, also after one is chosen, so a start row names each other
     // worker's actual reason, not only its rank.
     const readiness = (view: WorkerView): string | null => {
       const host = view.worker.host;
       if (executor.type === "t3") {
         if (view.t3Down) return "t3 not ready";
-        const t3 = t3Answer(view, item.project);
+        const t3 = t3Answer(view, project);
         if (t3 === "unreachable") return "t3 not ready";
-        if (t3 === "unknown") return `T3 Code does not know ${item.project}`;
+        if (t3 === "unknown") return `T3 Code does not know ${project}`;
       }
       if (kind === "merge") {
-        const path = mergeCheckout(item, ctx.config);
+        const path = mergeCheckout(item!, ctx.config);
         const found = ctx.checkout(host, path);
         if (found !== true) return found === null ? "checkout check got no answer" : `no checkout at ${path}`;
       }
-      if (kind === "build") {
-        const room = slotAnswer(host, item.project, lane);
+      if (needsSlot) {
+        const room = slotAnswer(host, project, lane, kind === "hunt" ? "hunt" : "item");
         if (room.error) return `slot report failed (${room.error})`;
-        const pending = sim.filter((s) => s.worker === host && s.project === item.project && s.lane === lane && s.pendingSlot).length;
+        if (kind === "hunt" && !room.applies) return `no permanent ${lane} slots for ${project}`;
+        const pending = sim.filter((s) => s.worker === host && s.project === project && s.lane === lane && s.pendingSlot).length;
         if (room.applies && room.idle - pending <= 0) return `no idle ${lane} slot`;
+        // A hunt is bound to a concrete slot; its lane is its own and one hunt per project
+        // runs at a time, so the first idle slot of the lane is free for it.
+        if (kind === "hunt" && !room.first) return `the slot report names no idle ${lane} slot (update DCL on the worker)`;
       }
       return null;
     };
@@ -273,10 +411,13 @@ export function planDispatch(ctx: PlanContext): Plan {
       const problem = readiness(view);
       if (problem) problems.push(`${host}: ${problem}`);
       else if (chosen) problems.push(`${host}: ready, ranked after ${chosen.worker} (fewer free slots or later in configuration)`);
-      else chosen = { item, kind, executor, worker: host, lane, start: true, reason: "", passed: problems };
+      else {
+        chosen = { item, slug, project, kind, executor, worker: host, lane, start: true, reason: "", passed: problems };
+        if (kind === "hunt") chosen.checkout = slotAnswer(host, project, lane, "hunt").first!;
+      }
     }
     if (chosen) {
-      sim.push({ worker: chosen.worker!, project: item.project, lane, pendingSlot: kind === "build" });
+      sim.push({ worker: chosen.worker!, project, lane, pendingSlot: needsSlot });
       return chosen;
     }
     return skip(problems.length ? `no worker: ${problems.join("; ")}` : "no worker configured");
@@ -398,6 +539,73 @@ function decideThread(input: ObserveInput): ObserveDecision {
   }
   if (thread.thread.runtimeMode !== mode) return { action: "mode-mismatch", found: thread.thread.runtimeMode };
   return { action: "resume" };
+}
+
+export interface HuntObserveInput {
+  entry: DispatchEntry;
+  thread: ThreadObservation;
+  /** The configured permission mode. */
+  mode: string;
+  /** Why the hunt may not start now (see `huntStartProblem`), or absent when it may. Checked
+   * only before the work is sent; an entry that may have had it is observed regardless. */
+  unauthorized?: string | null;
+  /** True only in the tick that started the thread, right after it chose the slot: the
+   * only time a hunt's work may go out. */
+  startedThisTick?: boolean;
+}
+
+/** Why a dispatched hunt that has not had its work yet must not get it now: the current
+ * configuration and controls no longer allow its start. Null when they do. */
+export function huntStartProblem(entry: DispatchEntry, config: LoopsConfig, control: DispatchControl): string | null {
+  const dispatch = config.dispatch;
+  if (!dispatch) return "central dispatch is off";
+  if (config.huntError) return `hunt section refused: ${config.huntError}`;
+  const block = config.hunt?.[entry.project];
+  if (!block) return "the project has no hunt block";
+  if (!block.enabled) return "hunt disabled (enabled: false)";
+  if (control.paused) return "central dispatch paused";
+  if (control.pausedProjects.includes(entry.project)) return "project paused";
+  if (dispatch.excludeProjects.includes(entry.project)) return "project excluded";
+  const worker = dispatch.workers.find((w) => w.host === entry.worker);
+  if (!worker?.kinds.includes("hunt")) return `worker ${entry.worker ?? "-"} no longer takes hunts`;
+  if (!dispatch.lanes.some((lane) => lane.name === entry.lane)) return `lane ${entry.lane} is no longer configured`;
+  if (block.lane !== entry.lane) return `the hunt now runs on lane ${block.lane}, not ${entry.lane}`;
+  const sharing = laneSharers(dispatch, entry.lane);
+  if (sharing.length) return `lane ${entry.lane} is shared with ${sharing.join(", ")}; a hunt needs a lane of its own`;
+  const route = routeFor(worker, dispatch);
+  const stored = entry.route;
+  const fields = ["host", "ssh", "shell", "t3Bin", "codexBin", "dclHome"] as const;
+  if (!stored || fields.some((field) => route[field] !== stored[field])) {
+    return `worker ${worker.host} is now reached another way than when the thread was started`;
+  }
+  const repo = config.projects[entry.project]?.repo;
+  if (repo !== entry.threadProject) return `${entry.project} is now at ${repo ?? "no configured path"}, not ${entry.threadProject ?? "-"}`;
+  return null;
+}
+
+/** What observing a dispatched hunt thread leads to. A hunt claims no item, so there is
+ * nothing to release, park or check a claim on: an entry never started ends with the
+ * worker's cooldown (`release`), a live thread is kept, and an ended one is dropped, never
+ * continued. The work goes out only in the tick that started the thread, and at most once: from `sending` on it is never sent again, and a
+ * thread that is not working is over, whether or not the work reached it. */
+export function decideHuntObservation(input: HuntObserveInput): ObserveDecision {
+  const { entry, thread, mode, unauthorized, startedThisTick } = input;
+  if (thread.kind === "unreachable") return { action: "unreachable" };
+  if (entry.phase === "starting" || entry.phase === "started") {
+    // A later tick never delivers: the slot and the authorization were checked only when the
+    // thread was started.
+    if (!startedThisTick) return { action: "release", reason: "the thread did not get its work in the tick that started it" };
+    if (thread.kind !== "thread") return { action: "release", reason: "the thread was never started" };
+    if (unauthorized) return { action: "drop", reason: `${unauthorized}; the work was not sent` };
+    if (thread.thread.runtimeMode !== mode) return { action: "mode-mismatch", found: thread.thread.runtimeMode };
+    return { action: "send-work" };
+  }
+  if (thread.kind !== "thread") return { action: "drop", reason: "T3 Code no longer knows the hunt thread" };
+  const status = classifyStatus(thread.thread.status);
+  if (status === "running") return { action: "keep", note: "running" };
+  if (status === "unknown") return { action: "keep", note: `unknown status ${thread.thread.status}` };
+  if (thread.thread.pendingRequestCount > 0) return { action: "keep", note: "waiting for the owner" };
+  return { action: "drop", reason: "the hunt thread ended" };
 }
 
 export interface JobObserveInput {

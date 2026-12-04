@@ -212,6 +212,11 @@ has already claimed, named in its work message with a kind (`verify`, `merge` or
   the program takes a stopped job for an interrupted one and sends it a "continue" (a
   Codex job is resumed in its session).
 
+A dispatched hunt thread (kind `hunt`, titled `Hunt <project> [<token>]`) has no item:
+it runs `/loops-hunt <project>` instead of this procedure and writes its token in the hunt
+ledger's firing row. Items the hunt files with `spec: waived` carry the owner's standing
+ruling for that class of finding, so a `build` of one needs no spec.
+
 ## Guardrails - never unattended
 
 - No merging to shared branches unless `HOUSE-RULES.md → Merge policy` explicitly

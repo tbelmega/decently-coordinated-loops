@@ -9,6 +9,7 @@ import { runPause, runPlan, runStatus, runTick, type RunDeps } from "./dispatch-
 import { remoteRunner, type Remote } from "./dispatch-remote.ts";
 import { processStartTime } from "./lock.ts";
 import { readState } from "./dispatch-state.ts";
+import { emptyHuntState } from "./hunt/hunt-state.ts";
 import { parseItemFileText } from "./parse.ts";
 import { renderBoardMd } from "./render.ts";
 import { createFakeT3, type FakeT3 } from "./test-fake-t3-harness.ts";
@@ -84,6 +85,12 @@ interface BoardOptions {
   executors?: Record<string, unknown>;
   /** Extra fields for each worker entry. */
   worker?: Record<string, unknown>;
+  /** Extra top-level loops.json sections. */
+  loops?: Record<string, unknown>;
+  /** Extra fields of a project's loops.json entry, by project name. */
+  projectFields?: Record<string, Record<string, unknown>>;
+  /** Extra files of the data repo, by path. */
+  files?: Record<string, string>;
 }
 
 function makeCodex(dir: string): string {
@@ -136,7 +143,7 @@ function board(items: Record<string, string>, dispatch: Record<string, unknown> 
   const loops = {
     owner: TEST_IDENTITIES.owner,
     priorityProjects: [HOUSEHOLD, DAYBOOK],
-    projects: Object.fromEntries(Object.entries(repos).map(([name, repo]) => [name, { repo }])),
+    projects: Object.fromEntries(Object.entries(repos).map(([name, repo]) => [name, { repo, ...opts.projectFields?.[name] }])),
     ...(opts.noDispatch
       ? {}
       : {
@@ -150,12 +157,14 @@ function board(items: Record<string, string>, dispatch: Record<string, unknown> 
             ...dispatch,
           },
         }),
+    ...opts.loops,
   };
   const files: Record<string, string> = {
     "loops.json": `${JSON.stringify(loops, null, 2)}\n`,
     ".gitignore": ".loops-sync.lock\n",
   };
   for (const [slug, text] of Object.entries(items)) files[`items/${slug}.md`] = text;
+  Object.assign(files, opts.files);
   const seedDir = mkdtempSync(join(tmpdir(), "dcl-dispatch-seed-"));
   writeFileSync(join(seedDir, "loops.json"), files["loops.json"]!);
   const config = loadConfig(seedDir);
@@ -729,6 +738,246 @@ describe("pause, resume and status", () => {
     expect(lines(b.out, "ITEM ")).toEqual([
       `ITEM a kind=verify worker=${HOST} executor=t3 lane=claude phase=running thread=mcp:thread-1 thread-status=running item-state=merged token=d-00000001`,
     ]);
+  });
+});
+
+describe("scheduled hunts", () => {
+  const HUNT_BLOCK = { enabled: true, everyHours: 5, lane: "hunter", issues: { github: "org/household-app" } };
+  const HUNT_STATE = `${JSON.stringify(emptyHuntState("c-mark"), null, 2)}\n`;
+  const LANES = [
+    { name: "claude", provider: "provider-a", model: "model-a" },
+    { name: "hunter", provider: "provider-h", model: "model-h" },
+  ];
+  /** Replaces the project checkout under `home` with a clone that has an origin and one
+   * permanent slot per lane for `host`; returns the origin's master head. */
+  const slotted = (home: string, host: string): string => {
+    const project = join(home, "work", "household-app");
+    rmSync(project, { recursive: true, force: true });
+    const origin = gitFixture({ "README.md": "project\n" }).clone("household-app");
+    sh(home, ["clone", "--quiet", origin, project]);
+    for (const lane of ["claude", "hunter"]) {
+      sh(project, ["branch", `agents/${host}-${lane}-1`]);
+      sh(project, ["worktree", "add", "--quiet", join(project, ".worktrees", `${host}-${lane}-1`), `agents/${host}-${lane}-1`]);
+    }
+    return sh(project, ["rev-parse", "origin/master"]);
+  };
+  const huntBoard = (items: Record<string, string>, opts: BoardOptions = {}) => {
+    const b = board(items, { lanes: LANES }, {
+      worker: { kinds: ["build", "verify", "merge", "hunt"] },
+      loops: { hunt: { [HOUSEHOLD]: HUNT_BLOCK }, trackers: { board: { kind: "github-projects", workspace: "org/household-app", team: "1", statusMap: { "in-progress": "In progress" } } } },
+      projectFields: { [HOUSEHOLD]: { tracker: "board" } },
+      files: { [`hunt/${HOUSEHOLD}.json`]: HUNT_STATE },
+      ...opts,
+    });
+    if (!opts.remote) slotted(b.localHome, HOST);
+    return b;
+  };
+  /** Rewrites the stored hunt entry, as if the tick that made it had stopped there. */
+  const setHuntPhase = (b: Board, phase: string) => {
+    const state = JSON.parse(readFileSync(b.statePath, "utf8"));
+    state.entries.find((e: { kind: string }) => e.kind === "hunt").phase = phase;
+    writeFileSync(b.statePath, JSON.stringify(state));
+  };
+  const huntThread = (b: Board) => b.fake.read().threads.find((t) => t.title.startsWith("Hunt "))!;
+
+  test("plan lists a hunt between verify and build, or says why it does not start", () => {
+    const b = huntBoard({ v: itemText("v"), i: itemText("i", { state: "idea", assignee: "-" }) });
+    expect(runPlan(b.deps(), { host: HOST })).toBe(0);
+    expect(lines(b.out, "START ")).toEqual([
+      `START v kind=verify project=${HOUSEHOLD} worker=${HOST} executor=t3 lane=claude`,
+      `START hunt:${HOUSEHOLD} kind=hunt project=${HOUSEHOLD} worker=${HOST} executor=t3 lane=hunter`,
+      `START i kind=build project=${HOUSEHOLD} worker=${HOST} executor=t3 lane=claude`,
+    ]);
+
+    const without = huntBoard(
+      { v: itemText("v") },
+      {
+        worker: {},
+        loops: { hunt: { [HOUSEHOLD]: HUNT_BLOCK, [DAYBOOK]: HUNT_BLOCK }, trackers: { board: { kind: "github-projects", workspace: "org/household-app", team: "1", statusMap: { "in-progress": "In progress" } } } },
+        projectFields: { [HOUSEHOLD]: { tracker: "board" }, [DAYBOOK]: { tracker: "board" } },
+      },
+    );
+    expect(runPlan(without.deps(), { host: HOST })).toBe(0);
+    expect(lines(without.out, "SKIP ")).toEqual([`SKIP hunt:${HOUSEHOLD} kind=hunt project=${HOUSEHOLD} lane=hunter reason=no worker: ${HOST}: takes no hunt`]);
+    expect(lines(without.out, "INELIGIBLE ")).toEqual([`INELIGIBLE hunt:${DAYBOOK} kind=hunt project=${DAYBOOK} lane=hunter reason=hunt not set up (no hunt/${DAYBOOK}.json)`]);
+  });
+
+  test("a tick starts a hunt thread without claiming an item, and drops it once the thread ends", () => {
+    const b = huntBoard({ v: itemText("v") });
+    expect(runTick(b.deps(), { host: HOST, init: true })).toBe(0);
+
+    const threads = b.fake.read().threads;
+    expect(threads.map((thread) => thread.title)).toEqual(["Title of v [d-00000001]", `Hunt ${HOUSEHOLD} [d-00000002]`]);
+    const hunt = threads[1]!;
+    expect(hunt.messages[0]!.text).toContain('Reply with the single word "ready"');
+    expect(hunt.messages[1]!.text).toContain(`Run /loops-hunt ${HOUSEHOLD}`);
+    expect(hunt.messages[1]!.text).toContain(`Host: ${HOST}. Lane: hunter. Dispatch token: d-00000002.`);
+    const slot = join(b.localHome, "work", "household-app", ".worktrees", `${HOST}-hunter-1`);
+    expect(hunt.messages[1]!.text).toContain(`Work in the permanent slot ${slot}: central dispatch reserved it for this firing.`);
+    expect(hunt.messages[1]!.text).toContain("firing row");
+    // Only the verify claim was committed; the hunt wrote nothing to the board.
+    expect(b.commits().filter((subject) => subject.startsWith("Dispatch "))).toEqual([`Dispatch v to ${HOST}/claude`]);
+    expect(sh(b.clone, ["status", "--porcelain"])).toBe("");
+    const state = readState(b.statePath)!;
+    expect(state.entries.map((e) => [e.slug, e.kind, e.phase])).toEqual([
+      ["v", "verify", "running"],
+      [`hunt:${HOUSEHOLD}`, "hunt", "running"],
+    ]);
+    expect(state.hunts?.[HOUSEHOLD]?.lastStartAt).toBe(state.entries[1]!.claimedAt);
+
+    b.out.length = 0;
+    expect(runStatus(b.deps())).toBe(0);
+    expect(lines(b.out, "HUNT ")).toEqual([
+      `HUNT ${HOUSEHOLD} worker=${HOST} executor=t3 lane=hunter slot=${slot} phase=running thread=${hunt.threadId} thread-status=running started=${state.entries[1]!.claimedAt} token=d-00000002`,
+    ]);
+
+    // The hunt thread ends: its entry is dropped, no item is touched, and the next hunt waits.
+    const head = sh(b.clone, ["rev-parse", "HEAD"]);
+    const itemBefore = b.read("items/v.md");
+    b.fake.update((s) => (s.threads[1]!.status = "completed"));
+    b.out.length = 0;
+    expect(runTick(b.deps(), { host: HOST })).toBe(0);
+    expect(lines(b.out, `OBSERVE hunt:${HOUSEHOLD} `)).toEqual([`OBSERVE hunt:${HOUSEHOLD} drop (the hunt thread ended)`]);
+    expect(readState(b.statePath)!.entries.map((e) => e.slug)).toEqual(["v"]);
+    expect(sh(b.clone, ["rev-parse", "HEAD"])).toBe(head);
+    expect(b.read("items/v.md")).toBe(itemBefore);
+    expect(b.fake.read().threads).toHaveLength(2);
+    expect(lines(b.out, `SKIP hunt:${HOUSEHOLD} `)).toEqual([expect.stringMatching(new RegExp(`^SKIP hunt:${HOUSEHOLD} kind=hunt project=${HOUSEHOLD} lane=hunter reason=not due until .* \\(every 5h\\)$`))]);
+  });
+
+  test("a hunt thread found without its work by a later tick is dropped, never sent work", () => {
+    const b = huntBoard({});
+    expect(runTick(b.deps(), { host: HOST, init: true })).toBe(0);
+    // As if the tick that started the thread had stopped before sending the work.
+    setHuntPhase(b, "started");
+    b.fake.update((s) => (s.threads[0]!.status = "idle"));
+    b.out.length = 0;
+    expect(runTick(b.deps(), { host: HOST })).toBe(0);
+    expect(lines(b.out, `OBSERVE hunt:${HOUSEHOLD} `)).toEqual([`OBSERVE hunt:${HOUSEHOLD} release (the thread did not get its work in the tick that started it)`]);
+    expect(huntThread(b).messages).toHaveLength(2);
+    const state = readState(b.statePath)!;
+    expect(state.entries).toEqual([]);
+    expect(Object.keys(state.cooldowns)).toEqual([HOST]);
+  });
+
+  test("a disable or pause pushed while the hunt thread starts stops its work from being sent", () => {
+    for (const change of ["disable", "pause"] as const) {
+      const b = huntBoard({});
+      const deps = b.deps();
+      const remote = deps.remote!;
+      let pushed = false;
+      deps.remote = {
+        run(route, words, options) {
+          const text = words.map((w) => (typeof w === "string" ? w : w.raw)).join(" ");
+          if (!pushed && text.includes("thread start")) {
+            pushed = true;
+            b.push((session) => {
+              if (change === "pause") writeFileSync(join(session, "dispatch-control.json"), `${JSON.stringify({ paused: true, pausedProjects: [], note: "" }, null, 2)}\n`);
+              else {
+                const loops = JSON.parse(readFileSync(join(session, "loops.json"), "utf8"));
+                loops.hunt[HOUSEHOLD].enabled = false;
+                writeFileSync(join(session, "loops.json"), `${JSON.stringify(loops, null, 2)}\n`);
+              }
+            }, `Change the hunt: ${change}`);
+          }
+          return remote.run(route, words, options);
+        },
+      };
+      expect(runTick(deps, { host: HOST, init: true })).toBe(0);
+      const reason = change === "disable" ? "hunt disabled (enabled: false)" : "central dispatch paused";
+      expect(lines(b.out, `OBSERVE hunt:${HOUSEHOLD} `)).toEqual([`OBSERVE hunt:${HOUSEHOLD} drop (${reason}; the work was not sent)`]);
+      expect(huntThread(b).messages).toHaveLength(1);
+      expect(readState(b.statePath)!.entries).toEqual([]);
+    }
+  });
+
+  test("a hunt takes a slot an interrupted firing left dirty, but never one a board item records", () => {
+    const b = huntBoard({});
+    const slot = join(b.localHome, "work", "household-app", ".worktrees", `${HOST}-hunter-1`);
+    writeFileSync(join(slot, "proof.test.ts"), "left by an interrupted proof\n");
+    expect(runPlan(b.deps(), { host: HOST })).toBe(0);
+    expect(lines(b.out, `START hunt:${HOUSEHOLD} `)).toHaveLength(1);
+
+    const claimed = huntBoard({ x: itemText("x", { state: "in-progress", assignee: "hunter" }) });
+    const claimedSlot = join(claimed.localHome, "work", "household-app", ".worktrees", `${HOST}-hunter-1`);
+    claimed.push((session) => {
+      const path = join(session, "items/x.md");
+      writeFileSync(path, readFileSync(path, "utf8").replace("---\n\nBody", `execution:\n  host: ${HOST}\n  worktree: ${claimedSlot}\n---\n\nBody`));
+    }, "Record x in the hunter slot");
+    sh(claimed.clone, ["pull", "--quiet"]);
+    expect(runPlan(claimed.deps(), { host: HOST })).toBe(0);
+    expect(lines(claimed.out, `SKIP hunt:${HOUSEHOLD} `)).toEqual([`SKIP hunt:${HOUSEHOLD} kind=hunt project=${HOUSEHOLD} lane=hunter reason=no worker: ${HOST}: no idle hunter slot`]);
+  });
+
+  test("hunt work is sent at most once: after an ambiguous send the thread is kept while it works, then dropped", () => {
+    const b = huntBoard({});
+    expect(runTick(b.deps(), { host: HOST, init: true })).toBe(0);
+    expect(huntThread(b).messages).toHaveLength(2);
+    // The send went through, but the tick stopped before it saved the running phase.
+    setHuntPhase(b, "sending");
+    b.out.length = 0;
+    expect(runTick(b.deps(), { host: HOST })).toBe(0);
+    expect(lines(b.out, `OBSERVE hunt:${HOUSEHOLD} `)).toEqual([`OBSERVE hunt:${HOUSEHOLD} keep (running)`]);
+    b.fake.update((s) => (s.threads[0]!.status = "idle"));
+    b.out.length = 0;
+    expect(runTick(b.deps(), { host: HOST })).toBe(0);
+    expect(lines(b.out, `OBSERVE hunt:${HOUSEHOLD} `)).toEqual([`OBSERVE hunt:${HOUSEHOLD} drop (the hunt thread ended)`]);
+    expect(huntThread(b).messages).toHaveLength(2);
+    expect(b.fake.read().calls.filter((call) => call[1] === "send")).toHaveLength(1);
+  });
+
+  test("a failed hunt send is not retried: the entry stays sending and ends when its thread is idle", () => {
+    const b = huntBoard({});
+    b.fake.update((s) => (s.failSend = true));
+    expect(runTick(b.deps(), { host: HOST, init: true })).toBe(0);
+    expect(readState(b.statePath)!.entries.map((e) => e.phase)).toEqual(["sending"]);
+    b.fake.update((s) => {
+      s.failSend = false;
+      s.threads[0]!.status = "idle";
+    });
+    expect(runTick(b.deps(), { host: HOST })).toBe(0);
+    expect(huntThread(b).messages).toHaveLength(1);
+    expect(readState(b.statePath)!.entries).toEqual([]);
+  });
+
+  test("a project without permanent slots on the worker starts no hunt", () => {
+    const b = huntBoard({});
+    const project = join(b.localHome, "work", "household-app");
+    for (const lane of ["claude", "hunter"]) {
+      sh(project, ["worktree", "remove", "--force", join(project, ".worktrees", `${HOST}-${lane}-1`)]);
+      sh(project, ["branch", "-D", `agents/${HOST}-${lane}-1`]);
+    }
+    expect(runPlan(b.deps(), { host: HOST })).toBe(0);
+    expect(lines(b.out, `SKIP hunt:${HOUSEHOLD} `)).toEqual([`SKIP hunt:${HOUSEHOLD} kind=hunt project=${HOUSEHOLD} lane=hunter reason=no worker: ${HOST}: no permanent hunter slots for ${HOUSEHOLD}`]);
+  });
+
+  test("the backoff reads the integration head through a worker when the control host has no checkout", () => {
+    const b = huntBoard({}, { remote: ["worker-a"] });
+    rmSync(join(b.localHome, "work", "household-app"), { recursive: true, force: true });
+    const head = slotted(b.workers["worker-a"]!.home, "worker-a");
+    const backedOff = (commit: string) => {
+      const now = Date.now() + LATER;
+      const state = { ...emptyHuntState("c-mark"), emptyStreak: 5, lastFiring: { at: new Date(now).toISOString(), commit } };
+      b.push((session) => writeFileSync(join(session, `hunt/${HOUSEHOLD}.json`), `${JSON.stringify(state, null, 2)}\n`), `Record a firing at ${commit}`);
+      sh(b.clone, ["pull", "--quiet"]);
+      writeFileSync(b.statePath, JSON.stringify({ version: 1, entries: [], cooldowns: {}, hunts: { [HOUSEHOLD]: { lastStartAt: new Date(now - 10 * 3_600_000).toISOString() } } }));
+      b.out.length = 0;
+      expect(runPlan(b.deps(), { host: HOST })).toBe(0);
+      return [...lines(b.out, "START hunt:"), ...lines(b.out, "SKIP hunt:")];
+    };
+    expect(backedOff(head)).toEqual([expect.stringMatching(/reason=backing off until \S+ \(every 20h after 5 empty firings in a row\)$/)]);
+    expect(backedOff("c-older")).toEqual([`START hunt:${HOUSEHOLD} kind=hunt project=${HOUSEHOLD} worker=worker-a executor=t3 lane=hunter`]);
+  });
+
+  test("a hunt thread that could not be started ends without touching any item and cools the worker down", () => {
+    const b = huntBoard({});
+    b.fake.update((s) => (s.failStart = true));
+    expect(runTick(b.deps(), { host: HOST, init: true })).toBe(0);
+    expect(lines(b.out, "END ")).toEqual([expect.stringContaining(`END hunt:${HOUSEHOLD} (the thread could not be started`)]);
+    const state = readState(b.statePath)!;
+    expect(state.entries).toEqual([]);
+    expect(Object.keys(state.cooldowns)).toEqual([HOST]);
+    expect(b.commits().some((subject) => subject.startsWith("Dispatch ") || subject.startsWith("Release "))).toBe(false);
   });
 });
 

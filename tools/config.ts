@@ -3,6 +3,7 @@ import { join } from "node:path";
 import {isReviewerId, reviewerIds, type ReviewerId} from "./review/reviewers.ts";
 import { validateDispatchConfig, type DispatchConfig } from "./dispatch-config.ts";
 import { validateTrackers, type TrackerConfig } from "./tracker/tracker-config.ts";
+import { validateHuntConfig, type HuntConfig } from "./hunt/hunt-config.ts";
 
 /** Where a project's lifecycle ends. `deploy` keeps the full tail
  * (`tested -> delivered -> accepted`): the owner releases the change and accepts it, and
@@ -407,6 +408,11 @@ export interface LoopsConfig {
    * other tool loads the rest of the configuration, so a dispatch section written for
    * another DCL version never stops sync or check on a host. */
   dispatchError?: string;
+  /** Scheduled bug hunts per project (hunt/hunt-config.ts). Absent means no project hunts. */
+  hunt?: Record<string, HuntConfig>;
+  /** Why the `hunt` section was refused. Only the hunt tool and the dispatch program's hunt
+   * kind fail on it, so a malformed hunt block never stops sync, check or other dispatch. */
+  huntError?: string;
   /** Global limit for agent instruction files; see `resolveAgentsDocLimit`. */
   agentsDoc?: AgentsDocConfig;
   /** Why an `agentsDoc` block (global or per project) was refused. Only `agents-length`
@@ -732,6 +738,25 @@ export function loadConfig(root: string): LoopsConfig {
   } catch (error) {
     config.agentsDocError = (error as Error).message;
     delete config.agentsDoc;
+  }
+  const rawHunt = (raw as { hunt?: unknown }).hunt;
+  if (rawHunt !== undefined) {
+    try {
+      config.hunt = validateHuntConfig(rawHunt, Object.keys(config.projects));
+      // A hunt issue gets a GitHub `#n` ticket, which the tracker resolves against its own
+      // repository: the two must be the same, or the ticket names another issue.
+      for (const [project, block] of Object.entries(config.hunt)) {
+        const name = config.projects[project]?.tracker;
+        const tracker = name === undefined ? undefined : config.trackers[name];
+        if (tracker === undefined) throw new Error(`hunt.${project}: the project needs a tracker (projects.${project}.tracker)`);
+        if (tracker.kind !== "github-projects" || tracker.workspace.toLowerCase() !== block.issues.github.toLowerCase()) {
+          throw new Error(`hunt.${project}.issues.github "${block.issues.github}" must be the repository of the project's GitHub tracker "${name}"`);
+        }
+      }
+    } catch (error) {
+      config.huntError = (error as Error).message;
+      delete config.hunt;
+    }
   }
   if (rawDispatch !== undefined) {
     const repos = Object.values(config.projects).flatMap((project) => (project?.repo ? [project.repo] : []));

@@ -116,6 +116,23 @@ describe("validateDispatchConfig", () => {
     expect(() => validateDispatchConfig(raw)).toThrow(message);
   });
 
+  test("a worker takes hunts only when its kinds list them; a hunt needs no executor", () => {
+    const config = validateDispatchConfig(
+      minimal({
+        workers: [
+          { host: "worker-a", ssh: "a@b", slots: 1 },
+          { host: "worker-b", ssh: "a@c", slots: 1, kinds: ["build", "hunt"] },
+          { host: "worker-c", ssh: "a@d", slots: 1, kinds: ["hunt"] },
+        ],
+      }),
+    );
+    expect(config.workers.map((worker) => worker.kinds)).toEqual([["build", "verify", "merge"], ["build", "hunt"], ["hunt"]]);
+    expect(Object.keys(config.executors)).toEqual(["build", "verify", "merge"]);
+    expect(() => validateDispatchConfig(minimal({ executors: { ...EXECUTORS, hunt: { type: "t3", lane: "claude" } } }))).toThrow(
+      "dispatch.executors.hunt is not a recognized key",
+    );
+  });
+
   test("an executable may not point into a project repository, in either spelling", () => {
     const repos = ["~/workspace/household-app", "/srv/daybook"];
     const worker = (codexBin: string) => minimal({ workers: [{ host: "worker-a", ssh: "a@b", slots: 1, codexBin }] });

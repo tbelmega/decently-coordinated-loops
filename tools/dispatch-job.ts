@@ -409,6 +409,7 @@ function supervise(args: Record<string, string>): number {
 
 function slots(args: Record<string, string>): number {
   const { repo, host, tool, branch } = args;
+  if (args.for !== undefined && args.for !== "hunt") return usage("slots --for takes only hunt");
   if (!repo || !host || !tool || !branch) return usage("slots needs --repo, --host, --tool and --branch");
   let claims: SlotClaim[];
   try {
@@ -424,7 +425,10 @@ function slots(args: Record<string, string>): number {
   try {
     const report = slotReport({ repo, host, tool, integrationBranch: branch, claims, env: readOnlyGitEnv(repo, objects) });
     const own = new RegExp(`^${host.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}-${tool}-[1-9][0-9]*$`);
-    print({ applies: report.slots.length > 0, idle: report.slots.filter((slot) => slot.idle && own.test(slot.name)).length });
+    // A hunt's lane is its own and every firing resets its slot, so for a hunt a slot left
+    // dirty or unintegrated by an interrupted firing is usable; one a board item records is not.
+    const usable = args.for === "hunt" ? report.slots.filter((slot) => own.test(slot.name) && slot.readable && slot.claimedBy.length === 0) : report.slots.filter((slot) => slot.idle && own.test(slot.name));
+    print({ applies: report.slots.length > 0, idle: usable.length, first: usable[0]?.path ?? null });
     return 0;
   } finally {
     rmSync(objects, { recursive: true, force: true });

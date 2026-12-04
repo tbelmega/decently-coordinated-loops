@@ -2,7 +2,7 @@
 // eligible board items and starts one job per item on a configured worker host
 // (cli-dispatch.ts). Absent means central dispatch is off. Validation fails closed on unknown
 // keys, like the review block.
-import type { DispatchKind } from "./dispatch-state.ts";
+import type { DispatchKind, ItemKind } from "./dispatch-state.ts";
 import { TOOL_PATTERN } from "./slots.ts";
 
 /** A named way to run a T3 Code thread: one provider and model. The name doubles as the
@@ -25,7 +25,13 @@ export interface DispatchCodexConfig {
   bin: string;
 }
 
-export const DISPATCH_KINDS: readonly DispatchKind[] = ["build", "verify", "merge"];
+/** The kinds that work a board item: each needs an executor, and a worker without `kinds`
+ * takes these. */
+export const ITEM_KINDS: readonly ItemKind[] = ["build", "verify", "merge"];
+
+/** Every kind a worker may list. `hunt` runs on the lane its project's `hunt` block names, so
+ * it has no executor, and a worker takes it only when its `kinds` lists it. */
+export const DISPATCH_KINDS: readonly DispatchKind[] = [...ITEM_KINDS, "hunt"];
 
 /** How one kind of work runs: as a T3 Code thread on a lane, or as a Codex CLI job. */
 export type DispatchExecutor = { type: "t3"; lane: string } | { type: "codex-cli"; model: string };
@@ -65,7 +71,7 @@ export interface DispatchConfig {
   codex: DispatchCodexConfig;
   lanes: DispatchLane[];
   workers: DispatchWorker[];
-  executors: Record<DispatchKind, DispatchExecutor>;
+  executors: Record<ItemKind, DispatchExecutor>;
 }
 
 export const DISPATCH_DEFAULTS = { quietHours: 6, retryCooldownMinutes: 60 } as const;
@@ -161,7 +167,7 @@ function optionalInteger(value: unknown, label: string, min: number, fallback: n
 }
 
 function kindList(value: unknown, label: string): DispatchKind[] {
-  if (value === undefined) return [...DISPATCH_KINDS];
+  if (value === undefined) return [...ITEM_KINDS];
   if (!Array.isArray(value) || value.length === 0) throw new Error(`${label} must be a non-empty list of kinds`);
   for (const kind of value) {
     if (!DISPATCH_KINDS.includes(kind as DispatchKind)) throw new Error(`${label}: "${String(kind)}" is not one of ${DISPATCH_KINDS.join(", ")}`);
@@ -213,11 +219,11 @@ function validateWorkers(raw: unknown, label: string, controlHost: string, proje
   });
 }
 
-function validateExecutors(raw: unknown, label: string, lanes: DispatchLane[]): Record<DispatchKind, DispatchExecutor> {
-  if (!isRecord(raw)) throw new Error(`${label} must be an object with an executor for each of ${DISPATCH_KINDS.join(", ")}`);
-  rejectUnknownKeys(raw, DISPATCH_KINDS, label);
-  const result = {} as Record<DispatchKind, DispatchExecutor>;
-  for (const kind of DISPATCH_KINDS) {
+function validateExecutors(raw: unknown, label: string, lanes: DispatchLane[]): Record<ItemKind, DispatchExecutor> {
+  if (!isRecord(raw)) throw new Error(`${label} must be an object with an executor for each of ${ITEM_KINDS.join(", ")}`);
+  rejectUnknownKeys(raw, ITEM_KINDS, label);
+  const result = {} as Record<ItemKind, DispatchExecutor>;
+  for (const kind of ITEM_KINDS) {
     const path = `${label}.${kind}`;
     const value = raw[kind];
     if (value === undefined) throw new Error(`${path} is required: every kind of work needs an executor`);

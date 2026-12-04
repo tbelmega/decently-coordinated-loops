@@ -202,6 +202,28 @@ follows loops-pickup → Dispatched item. Absent or `enabled: false`, it starts 
   the host keeps its checkouts in, which no board edit can move. A host without it, or
   with an empty one, refuses every command, as does a host without `realpath` (it must
   follow symlinks); plan shows such a worker as unreachable with a `dcl-guard` reason.
+- **Scheduled hunts** (kind `hunt`): for a project with a `loops.json → hunt.<project>`
+  block, `enabled: true` and a hunt state file (`hunt/<project>.json`, written by
+  `/loops-hunt setup`), a tick starts a T3 Code thread on the block's `lane` titled
+  `Hunt <project> [<token>]`, whose work message runs `/loops-hunt <project>` and names
+  the permanent slot dispatch gave it: the worker's first slot of the lane that no board
+  item records as its `execution.worktree`. A slot an interrupted firing left dirty or
+  unintegrated still counts, since each firing resets its slot. The lane must be a
+  configured dispatch lane that no executor uses as its slot tool (a `codex-cli` executor
+  uses `codex`; `executors` has no `hunt` entry), and whose name no session uses as its
+  slot tool, so its permanent slots belong to the hunt alone; a shared lane, or a worker
+  without such a slot of the lane for the project, starts no hunt. It claims and writes no
+  board item. It is due `everyHours` after the last start dispatch recorded in its state
+  file, longer while it backs off after empty firings, back to `everyHours` once the
+  integration branch moved (read in the control host's checkout, else on a worker that has
+  the project); one per project at a time; ordered after `verify` and `merge`, before
+  `build`; it takes a worker slot and a lane slot like a build and counts toward every
+  limit. A worker takes hunts only when its `kinds` lists `hunt` (the default is build,
+  verify, merge). The work message goes out only in the tick that started the thread, once,
+  after that tick fetched the data repo again and found the hunt still enabled, nothing
+  paused, and its lane, worker route and project path unchanged; a later tick ends a hunt
+  thread that has no work yet, and a hunt thread that stops working is dropped, never
+  continued or parked.
 - **Entries from before workers** (no `worker` in the state file) run on the control host:
   they are observed until they end, and parked for the owner where they would otherwise
   get work or a continue.
@@ -214,7 +236,7 @@ Commands:
   start. Runs in a clone of the data repo dedicated to the program; `--init` once, and
   again only after checking each worker for threads whose title ends with a claim tag
   such as `[d-1a2b3c4d]`, and for Codex job status files, when the state file was lost.
-- `status` - dispatched items with worker, executor, phase, thread id or job log path,
+- `status` - dispatched items and running hunts with worker, executor, phase, thread id or job log path,
   item state; worker cooldowns; pause flags.
 - `pause [--project <name>] [--note <text>]`, `resume [--project <name>]` - the committed
   `dispatch-control.json`, so a pause can come from any checkout that can push.

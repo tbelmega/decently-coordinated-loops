@@ -125,6 +125,30 @@ describe("slotReport", () => {
     expect(r.firstIdle?.name).toBe(`${HOST}-claude-10`);
   });
 
+  test("the first idle slot is one of the tool's own, never another tool's", () => {
+    const repo = fixtureRepo();
+    const busy = addSlot(repo, `${HOST}-claude-1`);
+    addSlot(repo, `${HOST}-hunter-1`);
+    commit(busy, "b.txt", "wip\n", "unmerged");
+    const r = report(repo);
+    expect(r.slots.map((s) => [s.name, s.idle])).toEqual([[`${HOST}-claude-1`, false], [`${HOST}-hunter-1`, true]]);
+    expect(r.firstIdle).toBeNull();
+  });
+
+  test("each slot says which board items record it, apart from its other reasons", () => {
+    const repo = fixtureRepo();
+    const dirty = addSlot(repo, `${HOST}-hunter-1`);
+    commit(dirty, "b.txt", "unintegrated\n", "proof");
+    writeFileSync(join(dirty, "c.txt"), "left behind\n");
+    const claimed = addSlot(repo, `${HOST}-hunter-2`);
+    const claim = { slug: "x-feature", state: "in-progress", host: HOST, worktree: claimed };
+    const r = report(repo, [claim]);
+    expect(r.slots.map((s) => [s.name, s.idle, s.readable, s.claimedBy])).toEqual([
+      [`${HOST}-hunter-1`, false, true, []],
+      [`${HOST}-hunter-2`, false, true, ["x-feature"]],
+    ]);
+  });
+
   test("the next free name skips names a branch already uses", () => {
     const repo = fixtureRepo();
     addSlot(repo, `${HOST}-claude-1`);

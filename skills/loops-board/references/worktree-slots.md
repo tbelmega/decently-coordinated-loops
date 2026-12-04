@@ -55,6 +55,9 @@ fleet sweep). Being behind is irrelevant, and commits ahead may already be on th
 integration branch through a squash; the tool checks content with a dry-run merge that
 leaves the slot branch and working tree untouched, so no rebase is needed to find out.
 
+`FIRST_IDLE` offers only your own tool's slots; never take another tool's slot. A lane's
+slots, such as a scheduled hunt's, belong to that lane.
+
 - **An idle slot exists:** tell the owner which worktree and branch you picked and ask
   them to confirm it. On a no, ask which slot to use instead, or offer the next free name.
 - **None is idle:** tell the owner the next free name and offer to create that slot. On

@@ -43,12 +43,17 @@ export interface Slot {
   idle: boolean;
   /** Why the slot is not idle; empty when idle. */
   reasons: string[];
+  /** False when git cannot read the slot's working tree. */
+  readable: boolean;
+  /** Active board items that record this slot as their `execution.worktree`. */
+  claimedBy: string[];
 }
 
 export interface SlotReport {
   integrationRef: string;
   slots: Slot[];
-  /** First idle slot in natural name order, or null. */
+  /** First idle slot of `tool` in natural name order, or null. Another tool's slots are
+   * listed but never offered: a lane's slots belong to that lane. */
   firstIdle: Slot | null;
   /** Lowest-numbered `<host>-<tool>-<n>` no worktree or branch uses yet. */
   nextFree: string;
@@ -145,6 +150,7 @@ export function slotReport(opts: {
     if (!isSlotName(name, host)) continue;
     if (canonical(worktree.path) !== canonical(join(repo, ".worktrees", name))) continue;
     const reasons: string[] = [];
+    const claimedBy: string[] = [];
     const status = git(worktree.path, ["status", "--porcelain"], env);
     if (!status.ok) reasons.push("git cannot read its working tree");
     else if (status.out) reasons.push("uncommitted changes");
@@ -152,9 +158,12 @@ export function slotReport(opts: {
     for (const claim of claims) {
       if (!OCCUPYING_STATES.has(claim.state) || !claim.worktree) continue;
       if (claim.host !== undefined && claim.host !== host) continue;
-      if (canonical(claim.worktree) === canonical(worktree.path)) reasons.push(`board item ${claim.slug} (${claim.state}) works here`);
+      if (canonical(claim.worktree) === canonical(worktree.path)) {
+        reasons.push(`board item ${claim.slug} (${claim.state}) works here`);
+        claimedBy.push(claim.slug);
+      }
     }
-    slots.push({ name, path: worktree.path, branch: worktree.branch, idle: reasons.length === 0, reasons });
+    slots.push({ name, path: worktree.path, branch: worktree.branch, idle: reasons.length === 0, reasons, readable: status.ok, claimedBy });
   }
   slots.sort((a, b) => naturalCompare(a.name, b.name));
 
@@ -170,7 +179,7 @@ export function slotReport(opts: {
   return {
     integrationRef: integration,
     slots,
-    firstIdle: slots.find((slot) => slot.idle) ?? null,
+    firstIdle: slots.find((slot) => slot.idle && slot.name.startsWith(`${host}-${tool}-`) && /^[1-9][0-9]*$/.test(slot.name.slice(host.length + tool.length + 2))) ?? null,
     nextFree: `${host}-${tool}-${n}`,
   };
 }

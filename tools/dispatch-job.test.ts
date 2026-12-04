@@ -226,6 +226,28 @@ describe("dispatch-job launcher", () => {
     expect(r).toMatchObject({ status: 0, json: { applies: false, idle: 0 } });
   });
 
+  test("slots for a hunt counts a dirty or unintegrated slot of the lane, never one a board item records", () => {
+    const h = fixture();
+    const repo = join(h.home, "repo");
+    const git = (cwd: string, ...args: string[]) => {
+      const r = spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { cwd, encoding: "utf8" });
+      if (r.status !== 0) throw new Error(r.stderr);
+    };
+    mkdirSync(repo);
+    git(repo, "init", "-q", "-b", "master");
+    writeFileSync(join(repo, "a.txt"), "a\n");
+    git(repo, "add", "a.txt");
+    git(repo, "commit", "-q", "-m", "base");
+    const slot = (n: number) => join(repo, ".worktrees", `worker-a-hunter-${n}`);
+    for (const n of [1, 2]) git(repo, "worktree", "add", "-q", "-b", `agents/worker-a-hunter-${n}`, slot(n), "master");
+    // Slot 1 holds what an interrupted proof left; slot 2 is clean but a board item records it.
+    writeFileSync(join(slot(1), "proof.test.ts"), "left behind\n");
+    const claims = JSON.stringify([{ slug: "x-feature", state: "in-progress", host: "worker-a", worktree: slot(2) }]);
+    const args = ["slots", "--repo", repo, "--host", "worker-a", "--tool", "hunter", "--branch", "master"];
+    expect(h.run(args, claims).json).toEqual({ applies: true, idle: 0, first: null });
+    expect(h.run([...args, "--for", "hunt"], claims).json).toEqual({ applies: true, idle: 1, first: slot(1) });
+  });
+
   test("rejects a token that is not a dispatch token", () => {
     const h = fixture();
     expect(h.run(["show", "--token", "../x"]).status).toBe(2);
