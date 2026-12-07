@@ -246,6 +246,15 @@ follows loops-pickup → Dispatched item. Absent or `enabled: false`, it starts 
   the end of the tick. Best effort: a journal that cannot be written is reported as
   `WARN journal` and dispatch goes on. `tools/cli-dispatch-report.ts --since <24h|10d|date>`
   reports any window from it (loops-queues → What central dispatch did).
+- **Status by Slack (optional).** `loops.json → dispatch.slack` (`user`: the owner's Slack
+  user ID; `tokenFile`: a mode 600 file on the control host with the token of a bot that has
+  `chat:write` and its Messages tab on) names who gets a direct message after every run:
+  what needs them, moved, was snoozed, revived or started, problems, and failed runs. For it
+  the timer runs `tools/cli-dispatch-slack.ts tick --host <name>`, which runs the tick, stops
+  it after 25 minutes, and exits with its code; a failed message is only a `WARN slack`.
+  `cli-dispatch-slack.ts test` sends a test message. Only the block on the clone's upstream
+  branch, as last fetched, counts. Update the control host's DCL before adding the block: an
+  older one refuses the unknown key.
 - **Entries from before workers** (no `worker` in the state file) run on the control host:
   they are observed until they end, and parked for the owner where they would otherwise
   get work or a continue.

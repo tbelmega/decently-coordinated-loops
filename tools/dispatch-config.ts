@@ -91,6 +91,8 @@ const TOP_KEYS = [
   "lanes",
   "workers",
   "executors",
+  // Read by the status report alone (dispatch-slack.ts): a mistake in it must not stop a run.
+  "slack",
 ] as const;
 const LANE_KEYS = ["name", "provider", "model"] as const;
 const T3_KEYS = ["bin", "mode"] as const;

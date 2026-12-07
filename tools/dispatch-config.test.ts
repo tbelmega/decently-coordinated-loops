@@ -44,6 +44,11 @@ describe("validateDispatchConfig", () => {
     expect(DISPATCH_DEFAULTS).toEqual({ quietHours: 6, retryCooldownMinutes: 60, snoozeDays: 7 });
   });
 
+  test("accepts a slack block and leaves judging it to the status report, so a bad one stops no run", () => {
+    expect(validateDispatchConfig(minimal({ slack: { user: "U0000001", tokenFile: "~/bot" } })).host).toBe(HOST);
+    expect(validateDispatchConfig(minimal({ slack: "nonsense" })).host).toBe(HOST);
+  });
+
   test("keeps every explicit value", () => {
     const config = validateDispatchConfig(
       minimal({
