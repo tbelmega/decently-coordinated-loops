@@ -330,4 +330,49 @@ describe("outboxHeadingProblems", () => {
       {line: 13, detail: 'entry 10 uses the retired type "decide" - re-type it as `question` when routing', advisory: true},
     ]);
   });
+
+  test.each([
+    ["a backtick fence", "```markdown", "```"],
+    ["a longer fence around a shorter one", "````markdown\n```", "```\n````"],
+    ["a tilde fence around backticks", "~~~\n```", "~~~"],
+    ["an indented fence", "  ```", "  ```"],
+    ["a fence nobody closed", "```", ""],
+  ])("reports an entry heading in an open entry inside %s", (_, open, close) => {
+    const text = `## Open\n\n### 7 - question · alpha · Real\n\n${open}\n### 8 - question · beta · Example\n${close}\n`;
+    const line = text.split("\n").indexOf("### 8 - question · beta · Example") + 1;
+    expect(outboxHeadingProblems(text)).toEqual([
+      {line, detail: "a heading inside a code block is read as a real one; indent it, or close the code block: ### 8 - question · beta · Example"},
+    ]);
+  });
+
+  test("reports a section heading inside a code block that ends or starts the open section", () => {
+    const ends = "## Open\n\n```\n## Example\n```\n";
+    const starts = "```\n## Open\n```\n\n## Open\n";
+    expect(outboxHeadingProblems(ends)).toEqual([{line: 4, detail: "a heading inside a code block is read as a real one; indent it, or close the code block: ## Example"}]);
+    expect(outboxHeadingProblems(starts)).toEqual([{line: 2, detail: "a heading inside a code block is read as a real one; indent it, or close the code block: ## Open"}]);
+  });
+
+  test("inline code at the start of a line opens no code block", () => {
+    expect(outboxHeadingProblems("## Open\n\n```a``` text\n\n### 7 - question · alpha · Real\n")).toEqual([]);
+  });
+
+  test("accepts an indented example heading, and any example outside the open section", () => {
+    const text = [
+      "```",
+      "## Example",
+      "### 8 - question · beta · Example",
+      "```",
+      "## Open",
+      "### 7 - question · alpha · Real",
+      "```",
+      "  ### 8 - question · beta · Example",
+      "```",
+      "## Answered",
+      "```",
+      "### 8 - question · beta · Example",
+      "```",
+    ];
+    expect(outboxHeadingProblems(text.join("\n"))).toEqual([]);
+    expect(outboxHeadingProblems(text.join("\r\n"))).toEqual([]);
+  });
 });

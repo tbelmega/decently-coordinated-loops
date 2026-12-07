@@ -62,7 +62,9 @@ first three separators are read as separators, so a title may contain both.
 `tools/outbox.ts` matches them literally: a middle dot is required between fields, and
 the hyphen needs a space on each side (older entries with an em dash there still
 parse). IDs are sequential at append time but sparse over the file's life, because routed entries are
-deleted; never renumber to close a gap, since answered entries are cited by ID.
+deleted; never renumber to close a gap, since answered entries are cited by ID. Inside an
+entry, indent any example line that would start with `## ` or `### `: readers take it as a
+real heading even in a code block, and `bun run check` rejects it there.
 
 - **`- item: <slug>`** is optional and authoritative when present: it joins the entry
   to its board item. Write it whenever the entry has one. Without it a reader guesses

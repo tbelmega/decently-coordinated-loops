@@ -443,19 +443,36 @@ export interface OutboxHeadingProblem {
 
 /** Every `### ` heading in OUTBOX.md that readers could not route: one that does not match
  * the entry heading, names a type outside the closed vocabulary, or reuses an id. Headings
- * inside fenced code blocks are examples, not entries. A surviving retired type is
+ * inside fenced code blocks are examples, not entries, outside `## Open`; inside it the
+ * readers ignore fences and act on them, so they are reported too. A surviving retired type is
  * advisory, because the contract re-types it at routing rather than forbidding it. */
 export function outboxHeadingProblems(text: string): OutboxHeadingProblem[] {
   const problems: OutboxHeadingProblem[] = [];
   const lineById = new Map<number, number>();
-  let fenced = false;
+  // The lines the readers take as the open section, with the heading that ends it.
+  const section = openSection(text);
+  const openFrom = section ? section.head.split("\n").length : Infinity;
+  const openTo = section ? openFrom + section.open.split("\n").length - 1 : 0;
+  // A fence closes only on its opener's character, repeated at least as often, alone.
+  let fence: string | null = null;
   text.split("\n").forEach((rawLine, index) => {
     const line = index + 1;
-    if (/^\s*(```|~~~)/.test(rawLine)) {
-      fenced = !fenced;
+    const run = /^\s*(`{3,}(?!.*`)|~{3,})/.exec(rawLine)?.[1];
+    if (fence === null && run) {
+      fence = run;
       return;
     }
-    if (fenced || !rawLine.startsWith("### ")) return;
+    if (fence !== null && run?.startsWith(fence) && rawLine.trim() === run) {
+      fence = null;
+      return;
+    }
+    if (fence !== null) {
+      if (line >= openFrom && line <= openTo && /^###? /.test(rawLine)) {
+        problems.push({line, detail: `a heading inside a code block is read as a real one; indent it, or close the code block: ${rawLine.trim()}`});
+      }
+      return;
+    }
+    if (!rawLine.startsWith("### ")) return;
     const heading = rawLine.trim();
     const match = ENTRY_HEADING.exec(heading.slice(4).trim());
     if (!match) {
