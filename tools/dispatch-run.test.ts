@@ -634,6 +634,32 @@ describe("review fixes", () => {
     expect(lines(b.out, "INELIGIBLE items/broken.md")).toEqual([expect.stringContaining("reason=unparseable")]);
   });
 
+  test.each(["archive", "for-delivery"])("a damaged file in %s/ is reported and other dependencies still resolve", (dir) => {
+    const dependent = (slug: string, target: string) => itemText(slug).replace("\nupdated:", `\ndepends-on: [${target}]\nupdated:`);
+    const b = board(
+      { a: dependent("a", "done"), b: dependent("b", "shipped"), c: dependent("c", "broken") },
+      {},
+      {
+        files: {
+          [`${dir}/broken.md`]: "no frontmatter here\n",
+          "archive/done.md": itemText("done", { state: "accepted" }),
+          "for-delivery/shipped.md": itemText("shipped", { state: "tested" }),
+        },
+      },
+    );
+    expect(runPlan(b.deps(), { host: HOST })).toBe(0);
+    expect(lines(b.out, "START ").map((line) => line.split(" ")[1])).toEqual(["a", "b"]);
+    expect(lines(b.out, `INELIGIBLE ${dir}/broken.md`)).toEqual([expect.stringContaining("reason=unparseable")]);
+  });
+
+  test("an archive that cannot be listed is reported and for-delivery/ still resolves", () => {
+    const dependent = itemText("a").replace("\nupdated:", "\ndepends-on: [shipped]\nupdated:");
+    const b = board({ a: dependent }, {}, { files: { archive: "a file, not a folder\n", "for-delivery/shipped.md": itemText("shipped", { state: "tested" }) } });
+    expect(runPlan(b.deps(), { host: HOST })).toBe(0);
+    expect(lines(b.out, "START ").map((line) => line.split(" ")[1])).toEqual(["a"]);
+    expect(lines(b.out, "INELIGIBLE archive reason=unparseable")).toHaveLength(1);
+  });
+
   test("park leaves an item alone whose next step changed since the claim", () => {
     const b = board({ a: itemText("a") });
     expect(runTick(b.deps(), { host: HOST, init: true })).toBe(0);

@@ -86,7 +86,7 @@ import { checkoutExists, codexJobs, probeWorker, remoteIntegrationHead, remoteSl
 import { formatSnapshotDate } from "./date.ts";
 import { acquireLock, refreshLock, releaseOwnLock } from "./lock.ts";
 import { isOpen, parseOutbox } from "./outbox.ts";
-import { loadArchiveDir, loadForDeliveryDir, parseItemFileText } from "./parse.ts";
+import { parseItemFileText } from "./parse.ts";
 import { buildUniverse } from "./readiness.ts";
 import { expandHome } from "./registration.ts";
 import { replaceActiveRow } from "./render.ts";
@@ -193,31 +193,38 @@ function onlyUnsnoozes(diff: string): boolean {
 interface Board {
   items: ItemFile[];
   universe: Map<string, ItemFile>;
-  /** Item files that do not parse, with the reason. */
+  /** Item files that do not parse, and finished-item folders that cannot be listed. */
   unparseable: { path: string; reason: string }[];
 }
 
-/** Reads items/ one file at a time, so one damaged file is reported instead of stopping the
+/** Reads the board one file at a time, so one damaged file is reported instead of stopping the
  * scan. A damaged item resolves as missing for dependencies, which never satisfies. */
 function loadBoard(root: string): Board {
-  const dir = join(root, "items");
-  const items: ItemFile[] = [];
   const unparseable: Board["unparseable"] = [];
-  for (const name of existsSync(dir) ? readdirSync(dir).filter((f) => f.endsWith(".md")).sort() : []) {
-    const path = `items/${name}`;
-    try {
-      items.push(parseItemFileText(path, readFileSync(join(dir, name), "utf8")));
-    } catch (error) {
-      unparseable.push({ path, reason: (error as Error).message.split("\n")[0]! });
+  const load = (folder: string): ItemFile[] => {
+    const dir = join(root, folder);
+    const loaded: ItemFile[] = [];
+    for (const name of existsSync(dir) ? readdirSync(dir).filter((f) => f.endsWith(".md")).sort() : []) {
+      const path = `${folder}/${name}`;
+      try {
+        loaded.push(parseItemFileText(path, readFileSync(join(dir, name), "utf8")));
+      } catch (error) {
+        unparseable.push({ path, reason: (error as Error).message.split("\n")[0]! });
+      }
     }
-  }
-  let others: ItemFile[] = [];
-  try {
-    others = [...loadArchiveDir(join(root, "archive")), ...loadForDeliveryDir(join(root, "for-delivery"))];
-  } catch {
-    // A damaged archived item only weakens dependency resolution, which then fails closed.
-  }
-  return { items, universe: buildUniverse([...others, ...items]), unparseable };
+    return loaded;
+  };
+  // Finished items only resolve dependencies, so a folder of them may fail without stopping the scan.
+  const loadFinished = (folder: string): ItemFile[] => {
+    try {
+      return load(folder);
+    } catch (error) {
+      unparseable.push({ path: folder, reason: (error as Error).message.split("\n")[0]! });
+      return [];
+    }
+  };
+  const items = load("items");
+  return { items, universe: buildUniverse([...loadFinished("archive"), ...loadFinished("for-delivery"), ...items]), unparseable };
 }
 
 function stoppedAsks(root: string, universe: Map<string, ItemFile>): number {
