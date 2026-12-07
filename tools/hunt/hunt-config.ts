@@ -16,6 +16,15 @@ export interface HuntIssuesConfig {
 export interface HuntTrustedConfig {
   /** GitHub logins whose comments may direct the work on a finding. */
   github: string[];
+  /** Slack user IDs whose replies may do the same. */
+  slack: string[];
+}
+
+export interface HuntSlackConfig {
+  /** Channel ID, not its name. */
+  channel: string;
+  /** File holding the bot token, on the host the hunt runs on. */
+  tokenFile: string;
 }
 
 export interface HuntConfig {
@@ -36,6 +45,8 @@ export interface HuntConfig {
   exclude: string[];
   issues: HuntIssuesConfig;
   trusted: HuntTrustedConfig;
+  /** Absent means the hunt does not use Slack. */
+  slack?: HuntSlackConfig;
 }
 
 export const HUNT_DEFAULTS = {
@@ -59,6 +70,7 @@ const KEYS = [
   "exclude",
   "issues",
   "trusted",
+  "slack",
 ] as const;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -104,11 +116,32 @@ function validateBlock(raw: unknown, label: string): HuntConfig {
     labels: stringList(raw.issues.labels, `${label}.issues.labels`, []),
   };
 
-  let trusted: HuntTrustedConfig = { github: [] };
+  let trusted: HuntTrustedConfig = { github: [], slack: [] };
   if (raw.trusted !== undefined) {
     if (!isRecord(raw.trusted)) throw new Error(`${label}.trusted must be an object`);
-    rejectUnknownKeys(raw.trusted, ["github"], `${label}.trusted`);
-    trusted = { github: stringList(raw.trusted.github, `${label}.trusted.github`, []) };
+    rejectUnknownKeys(raw.trusted, ["github", "slack"], `${label}.trusted`);
+    trusted = {
+      github: stringList(raw.trusted.github, `${label}.trusted.github`, []),
+      slack: stringList(raw.trusted.slack, `${label}.trusted.slack`, []),
+    };
+    for (const [index, user] of trusted.slack.entries()) {
+      // Without the value: it could be a token pasted into the wrong field.
+      if (!/^[UW][A-Z0-9]{6,}$/.test(user)) throw new Error(`${label}.trusted.slack[${index}] is not a Slack user ID (U... or W...)`);
+    }
+  }
+
+  let slack: HuntSlackConfig | undefined;
+  if (raw.slack !== undefined) {
+    if (!isRecord(raw.slack)) throw new Error(`${label}.slack must be an object`);
+    rejectUnknownKeys(raw.slack, ["channel", "tokenFile"], `${label}.slack`);
+    const { channel, tokenFile } = raw.slack;
+    if (typeof channel !== "string" || !/^[CG][A-Z0-9]{6,}$/.test(channel)) {
+      throw new Error(`${label}.slack.channel must be a Slack channel ID (C... or G...), not its name`);
+    }
+    if (typeof tokenFile !== "string" || !/^(~\/|\/)./.test(tokenFile)) {
+      throw new Error(`${label}.slack.tokenFile must be an absolute or ~/ path`);
+    }
+    slack = { channel, tokenFile };
   }
 
   const lenses = stringList(raw.lenses, `${label}.lenses`, [...HUNT_LENSES]);
@@ -140,6 +173,7 @@ function validateBlock(raw: unknown, label: string): HuntConfig {
     exclude,
     issues,
     trusted,
+    ...(slack === undefined ? {} : { slack }),
   };
 }
 

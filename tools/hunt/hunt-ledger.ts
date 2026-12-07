@@ -13,16 +13,16 @@ Brake: off
 ${SUMMARY_PREFIX} 0 firings, 0 filed, 0 minor, 0 refuted, 0 false positives
 
 ## Findings
-| # | Candidate | Severity | Item | Issue | Published | Merged | Fix comment | Dispute | Issue open | Class | Comments read to |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| # | Candidate | Severity | Item | Issue | Published | Merged | Fix comment | Dispute | Issue open | Class | Comments read to | Slack ts | Slack fix | Replies read to |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 
 ## Minor findings (P2, not filed)
 | Date | Start | Lens | Summary | Test |
 | --- | --- | --- | --- | --- |
 
 ## Open questions
-| Id | Asked | Outbox entry | Candidate |
-| --- | --- | --- | --- |
+| Id | Asked | Outbox entry | Candidate | Slack ts | Replies read to | Reminded |
+| --- | --- | --- | --- | --- | --- | --- |
 
 ## Queued candidates
 | Id | Since | Source | Severity | Status | Summary | Record |

@@ -22,7 +22,7 @@ describe("validateHuntConfig", () => {
       lenses: [...HUNT_LENSES],
       exclude: [],
       issues: { github: "Org/app", labels: [] },
-      trusted: { github: [] },
+      trusted: { github: [], slack: [] },
     });
   });
 
@@ -51,6 +51,19 @@ describe("validateHuntConfig", () => {
     expect(hunt.app!.trusted.github).toEqual(["someone"]);
   });
 
+  test("accepts a Slack channel and trusted Slack users", () => {
+    const slack = { channel: "C0123456", tokenFile: "~/.secrets/slack-app" };
+    const hunt = validateHuntConfig({ app: { ...minimal, slack, trusted: { slack: ["U0123456"] } } }, ["app"]);
+    expect(hunt.app!.slack).toEqual(slack);
+    expect(hunt.app!.trusted).toEqual({ github: [], slack: ["U0123456"] });
+  });
+
+  test("never repeats a token pasted into the Slack user list", () => {
+    const load = () => validateHuntConfig({ app: { ...minimal, trusted: { slack: ["U0123456", "xoxb-1-secret"] } } }, ["app"]);
+    expect(load).toThrow("trusted.slack[1]");
+    expect(load).not.toThrow("secret");
+  });
+
   test.each([
     [{ other: minimal }, 'hunt.other: "other" is not a project under projects'],
     [{ app: { lane: "codex" } }, "hunt.app.issues is required"],
@@ -62,7 +75,13 @@ describe("validateHuntConfig", () => {
     [{ app: { ...minimal, everyHours: 10, maxBackoffHours: 5 } }, "hunt.app.maxBackoffHours must be >= everyHours"],
     [{ app: { ...minimal, exclude: ["/abs/**"] } }, 'hunt.app.exclude: "/abs/**" must be a repository-relative glob'],
     [{ app: { ...minimal, maxOpenFinding: 3 } }, "hunt.app.maxOpenFinding is not a recognized key"],
-    [{ app: { ...minimal, trusted: { slack: ["U1"] } } }, "hunt.app.trusted.slack is not a recognized key"],
+    [{ app: { ...minimal, trusted: { email: ["x"] } } }, "hunt.app.trusted.email is not a recognized key"],
+    [{ app: { ...minimal, trusted: { slack: ["someone"] } } }, "hunt.app.trusted.slack[0] is not a Slack user ID"],
+    [{ app: { ...minimal, slack: "C0123456" } }, "hunt.app.slack must be an object"],
+    [{ app: { ...minimal, slack: { channel: "#bugs", tokenFile: "~/.secrets/x" } } }, "hunt.app.slack.channel must be a Slack channel ID"],
+    [{ app: { ...minimal, slack: { channel: "C0123456" } } }, "hunt.app.slack.tokenFile must be an absolute or ~/ path"],
+    [{ app: { ...minimal, slack: { channel: "C0123456", tokenFile: "secrets/x" } } }, "hunt.app.slack.tokenFile must be an absolute or ~/ path"],
+    [{ app: { ...minimal, slack: { channel: "C0123456", tokenFile: "~/x", token: "y" } } }, "hunt.app.slack.token is not a recognized key"],
   ])("rejects %j", (raw, message) => {
     expect(() => validateHuntConfig(raw, ["app"])).toThrow(message);
   });
