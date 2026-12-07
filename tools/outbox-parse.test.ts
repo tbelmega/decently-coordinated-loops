@@ -336,6 +336,8 @@ describe("outboxHeadingProblems", () => {
     ["a longer fence around a shorter one", "````markdown\n```", "```\n````"],
     ["a tilde fence around backticks", "~~~\n```", "~~~"],
     ["an indented fence", "  ```", "  ```"],
+    ["a fence with a delimiter indented as content", "```\n    ```", "```"],
+    ["a fence after a list", "- item\n\ntext\n\n  ```", "```"],
     ["a fence nobody closed", "```", ""],
   ])("reports an entry heading in an open entry inside %s", (_, open, close) => {
     const text = `## Open\n\n### 7 - question · alpha · Real\n\n${open}\n### 8 - question · beta · Example\n${close}\n`;
@@ -353,7 +355,16 @@ describe("outboxHeadingProblems", () => {
   });
 
   test("inline code at the start of a line opens no code block", () => {
-    expect(outboxHeadingProblems("## Open\n\n```a``` text\n\n### 7 - question · alpha · Real\n")).toEqual([]);
+    expect(outboxHeadingProblems("## Open\n\n```a``` text\n\n### 7 malformed\n")).toEqual([
+      {line: 5, detail: 'not "### <id> - <type> · <project> · <title>": ### 7 malformed'},
+    ]);
+  });
+
+  test("a list item's code block ends with the list item", () => {
+    const text = "## Open\n\n### 7 - question · alpha · One\n\n- Example:\n\n  ```\n  code\n\n### 8 - question · beta · Two\n### 9 malformed\n";
+    expect(outboxHeadingProblems(text)).toEqual([
+      {line: 11, detail: 'not "### <id> - <type> · <project> · <title>": ### 9 malformed'},
+    ]);
   });
 
   test("accepts an indented example heading, and any example outside the open section", () => {
