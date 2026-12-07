@@ -1052,10 +1052,10 @@ export function parseReviewLedger(input: unknown): ReviewLedger {
       }
     }
   }
-  const failureCoordinateLedger = {rounds, failures, supersessions};
+  const expectedFailureCoordinates = derivedFailureCoordinates({rounds, failures, supersessions});
   for (const [failureIndex, failure] of (failures ?? []).entries()) {
     if (failure.epoch === undefined || failure.logicalRound === undefined || !failure.attempt) continue;
-    const expected = derivedFailureCoordinates(failureCoordinateLedger, failureIndex);
+    const expected = expectedFailureCoordinates[failureIndex];
     if (
       failure.epoch !== expected.epoch ||
       failure.logicalRound !== expected.logicalRound ||
@@ -1141,12 +1141,11 @@ function attemptSuffix(attemptNumber: number): string {
 
 type FailureCoordinateLedger = Pick<ReviewLedger, "rounds" | "failures" | "supersessions">;
 
-function derivedFailureCoordinates(
+/** The round a failed attempt belongs to. */
+function failureRound(
   ledger: FailureCoordinateLedger,
-  failureIndex: number,
-): {epoch: number; logicalRound: number; attempt: string} {
-  const failure = ledger.failures?.[failureIndex];
-  if (!failure) throw new Error(`review failure ${failureIndex} not found`);
+  failure: {attemptedAt: string},
+): {epoch: number; logicalRound: number} {
   let epoch = 1;
   let epochStart = 0;
   for (const supersession of ledger.supersessions ?? []) {
@@ -1159,24 +1158,35 @@ function derivedFailureCoordinates(
     .slice(epochStart, epochEnd)
     .filter((round) => round.reviewedAt < failure.attemptedAt)
     .length;
-  const coordinate = {epoch, logicalRound: completedBeforeAttempt + 1};
-  const priorAttempts = (ledger.failures ?? []).slice(0, failureIndex).filter((_, priorIndex) => {
-    const prior = derivedFailureCoordinates(ledger, priorIndex);
-    return prior.epoch === coordinate.epoch && prior.logicalRound === coordinate.logicalRound;
-  }).length;
-  return {...coordinate, attempt: attemptSuffix(priorAttempts + 1)};
+  return {epoch, logicalRound: completedBeforeAttempt + 1};
 }
 
-function failureCoordinates(
-  ledger: FailureCoordinateLedger,
-  failureIndex: number,
-): {epoch: number; logicalRound: number; attempt: string} {
-  const failure = ledger.failures?.[failureIndex];
-  if (!failure) throw new Error(`review failure ${failureIndex} not found`);
-  if (failure.epoch !== undefined && failure.logicalRound !== undefined && failure.attempt) {
-    return {epoch: failure.epoch, logicalRound: failure.logicalRound, attempt: failure.attempt};
-  }
-  return derivedFailureCoordinates(ledger, failureIndex);
+interface FailureCoordinates {
+  epoch: number;
+  logicalRound: number;
+  attempt: string;
+}
+
+/** Every failure's coordinates from ledger history, in one pass over the failures. */
+function derivedFailureCoordinates(ledger: FailureCoordinateLedger): FailureCoordinates[] {
+  const attempts = new Map<string, number>();
+  return (ledger.failures ?? []).map((failure) => {
+    const round = failureRound(ledger, failure);
+    const key = `${round.epoch}:${round.logicalRound}`;
+    const attempt = (attempts.get(key) ?? 0) + 1;
+    attempts.set(key, attempt);
+    return {...round, attempt: attemptSuffix(attempt)};
+  });
+}
+
+/** Every failure's coordinates: the stored ones, or derived for a legacy failure. */
+function failureCoordinates(ledger: FailureCoordinateLedger): FailureCoordinates[] {
+  const derived = derivedFailureCoordinates(ledger);
+  return (ledger.failures ?? []).map(({epoch, logicalRound, attempt}, failureIndex) =>
+    epoch !== undefined && logicalRound !== undefined && attempt
+      ? {epoch, logicalRound, attempt}
+      : derived[failureIndex],
+  );
 }
 
 /** Enforcement contract rule 5: a changed patch series resets round mechanics only. The
@@ -1219,10 +1229,9 @@ export function supersedeLedgerBase(
 export function recordReviewFailure(ledger: ReviewLedger, failure: ReviewFailure): ReviewLedger {
   const epoch = activeReviewEpoch(ledger);
   const logicalRound = liveRounds(ledger).length + 1;
-  const priorAttempts = (ledger.failures ?? []).filter((_, failureIndex) => {
-    const prior = failureCoordinates(ledger, failureIndex);
-    return prior.epoch === epoch && prior.logicalRound === logicalRound;
-  }).length;
+  const priorAttempts = failureCoordinates(ledger).filter((prior) =>
+    prior.epoch === epoch && prior.logicalRound === logicalRound,
+  ).length;
   return {
     ...ledger,
     failures: [
@@ -1722,8 +1731,9 @@ export function renderReviewLedger(ledger: ReviewLedger): string {
   }
   if (ledger.failures?.length) {
     lines.push("", "## Incomplete attempts");
+    const coordinates = failureCoordinates(ledger);
     for (const [failureIndex, failure] of ledger.failures.entries()) {
-      const {epoch, logicalRound, attempt} = failureCoordinates(ledger, failureIndex);
+      const {epoch, logicalRound, attempt} = coordinates[failureIndex];
       lines.push(
         "",
         `- Round ${logicalRound}-${attempt} (epoch ${epoch}), ${failure.attemptedAt}: \`${failure.headSha.slice(0, 12)}\` with \`${failure.model}\`: ${failure.reason}`,

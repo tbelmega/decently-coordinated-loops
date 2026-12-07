@@ -202,6 +202,24 @@ describe("addReviewRound", () => {
     }
   });
 
+  test("reads a ledger with many failed attempts without exponential work", () => {
+    let ledger = createReviewLedger({branch: "feature", baseRef: "master", baseSha: "b0"});
+    for (let minute = 0; minute < 32; minute += 1) {
+      ledger = recordReviewFailure(ledger, {
+        headSha: "h1",
+        model: "m",
+        attemptedAt: `2026-08-23T10:${String(minute).padStart(2, "0")}:00Z`,
+        reason: "timeout",
+      });
+    }
+    const persisted = JSON.parse(JSON.stringify(ledger));
+    const startedAt = performance.now();
+    const parsed = parseReviewLedger(persisted);
+    const elapsed = performance.now() - startedAt;
+    expect(parsed.failures?.at(-1)).toMatchObject({epoch: 1, logicalRound: 1, attempt: "af"});
+    expect(elapsed).toBeLessThan(1000);
+  });
+
   test("fails closed on decreasing persisted supersession boundaries", () => {
     let ledger = addReviewRound(
       createReviewLedger({branch: "feature", baseRef: "master", baseSha: "b0"}),
