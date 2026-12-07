@@ -110,6 +110,15 @@ tickets: [ABC-123, ABC-130]   # only for a project with a tracker. GitHub ids ne
   the board; omitted = undecided
 next-step: The single concrete next action. Mandatory; never leave stale.
 updated: YYYY-MM-DD
+snoozed-until: <ISO date-time with time and zone>   # optional; central dispatch leaves
+  the item alone until then (it writes this after a hold or a park). Delete it to make a
+  held item eligible at the next tick, or to revive a blocked item that has snoozed-from
+  then (a block without snoozed-from always waits for the owner); set it far ahead to
+  keep an item parked
+snoozed-from: idea | spec-filed | implemented | merged   # only on a blocked item: the
+  state central dispatch restores when the snooze ends (loops-dispatch → Central
+  dispatch). Moving an item out of blocked by hand, to unblock or drop it, deletes both
+  snooze fields
 execution:                    # last-recorded location; not liveness or a lock
   host: <opaque host name>
   worktree: <absolute Git worktree path on that host>

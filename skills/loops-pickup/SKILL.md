@@ -199,6 +199,12 @@ has already claimed, named in its work message with a kind (`verify`, `merge` or
   working unless the newest log line ending in `(dispatch <token>).` carries its own token
   and no line ending in `(dispatch <its token> ended).` follows it (the program writes that
   suffix when it releases or parks the claim);
+- on that same fresh read, also after a "continue", does no work on an item the owner
+  snoozed meanwhile: `snoozed-until` in the future, a malformed snooze field, or
+  `snoozed-from` on an item that is not `blocked`. It logs why with `(dispatch <token>)`
+  and changes nothing else, except that a `build` item still `in-progress`, on which it has
+  done nothing, goes back to `spec-filed` (with `links.spec`) or `idea`; one it has begun it
+  parks as below. An item the owner moved to another state stays there;
 - refines `assignee` to its slot lane when it takes a slot, then continues: `verify` with
   "Verify an integrated item", `merge` with `references/integration.md` as the project's
   merge policy allows, `build` with steps 4 and 5 (a `build` item without a concrete spec
@@ -210,7 +216,10 @@ has already claimed, named in its work message with a kind (`verify`, `merge` or
 - whenever it ends without changing the item's state (a `verify` hold, for example),
   appends a log line that says why and ends with `(dispatch <token>)`. Without that line
   the program takes a stopped job for an interrupted one and sends it a "continue" (a
-  Codex job is resumed in its session).
+  Codex job is resumed in its session);
+- sets no snooze when it ends in a hold or parks the item: the program writes
+  `snoozed-until` (and, for a park, `snoozed-from`) at cleanup and takes the item up again
+  when it ends.
 
 A dispatched hunt thread (kind `hunt`, titled `Hunt <project> [<token>]`) has no item:
 it runs `/loops-hunt <project>` instead of this procedure and writes its token in the hunt

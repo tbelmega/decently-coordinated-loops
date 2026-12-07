@@ -64,6 +64,8 @@ export interface DispatchConfig {
   quietHours: number;
   /** How long a worker starts nothing after a failed start or a park. */
   retryCooldownMinutes: number;
+  /** How long a held or parked item waits before dispatch takes it up again. */
+  snoozeDays: number;
   /** With more open stopped asks in the outbox than this, only `verify` starts. Off when absent. */
   ownerBackpressure?: number;
   excludeProjects: string[];
@@ -74,13 +76,14 @@ export interface DispatchConfig {
   executors: Record<ItemKind, DispatchExecutor>;
 }
 
-export const DISPATCH_DEFAULTS = { quietHours: 6, retryCooldownMinutes: 60 } as const;
+export const DISPATCH_DEFAULTS = { quietHours: 6, retryCooldownMinutes: 60, snoozeDays: 7 } as const;
 
 const TOP_KEYS = [
   "enabled",
   "host",
   "quietHours",
   "retryCooldownMinutes",
+  "snoozeDays",
   "ownerBackpressure",
   "excludeProjects",
   "t3",
@@ -164,6 +167,15 @@ function integer(value: unknown, label: string, min: number): number {
 
 function optionalInteger(value: unknown, label: string, min: number, fallback: number): number {
   return value === undefined ? fallback : integer(value, label, min);
+}
+
+/** Keeps every deadline a four-digit year, as item timestamps have. */
+const MAX_SNOOZE_DAYS = 3650;
+
+function boundedSnoozeDays(value: unknown, label: string): number {
+  const days = optionalInteger(value, label, 1, DISPATCH_DEFAULTS.snoozeDays);
+  if (days > MAX_SNOOZE_DAYS) throw new Error(`${label} must be an integer from 1 to ${MAX_SNOOZE_DAYS}`);
+  return days;
 }
 
 function kindList(value: unknown, label: string): DispatchKind[] {
@@ -292,6 +304,7 @@ export function validateDispatchConfig(raw: unknown, projectRepos: readonly stri
       0,
       DISPATCH_DEFAULTS.retryCooldownMinutes,
     ),
+    snoozeDays: boundedSnoozeDays(raw.snoozeDays, `${label}.snoozeDays`),
     ownerBackpressure: raw.ownerBackpressure === undefined ? undefined : integer(raw.ownerBackpressure, `${label}.ownerBackpressure`, 0),
     excludeProjects,
     t3,

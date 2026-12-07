@@ -125,6 +125,20 @@ describe("validateItems resolves each item's lifecycle from its project", () => 
   });
 });
 
+describe("validateItem snooze fields", () => {
+  test("accepts snoozed-from on a blocked item", () => {
+    expect(validateItem(item({ state: "blocked", nextActor: "owner", awaiting: "unblock", snoozedUntil: "2026-07-17T00:00:00.000Z", snoozedFrom: "idea" }))).toEqual([]);
+  });
+
+  test("reports snoozed-from on an item that is not blocked", () => {
+    expect(validateItem(item({ state: "merged", snoozedFrom: "merged" }))).toEqual(["snoozed-from belongs only on a blocked item (state is merged)"]);
+  });
+
+  test("accepts snoozed-until on any state", () => {
+    expect(validateItem(item({ state: "merged", snoozedUntil: "2026-07-17T00:00:00.000Z" }))).toEqual([]);
+  });
+});
+
 describe("validateItem", () => {
   test("accepts a fully canonical item", () => {
     expect(validateItem(item({}))).toEqual([]);

@@ -233,6 +233,53 @@ Body.
     expect(item.awaiting).toBeUndefined();
   });
 
+  test("parses the dispatch snooze fields", () => {
+    const text = `---
+title: "Parked"
+project: alpha
+state: blocked
+next-actor: owner
+awaiting: unblock
+next-step: "Owner: unblock"
+updated: 2026-07-01
+snoozed-until: "2026-07-08T12:00:00.000Z"
+snoozed-from: spec-filed
+---
+`;
+    const item = parseItemFileText("items/parked.md", text);
+    expect(item.snoozedUntil).toBe("2026-07-08T12:00:00.000Z");
+    expect(item.snoozedFrom).toBe("spec-filed");
+    expect(item.frontmatterErrors).toBeUndefined();
+    const plain = parseItemFileText("items/plain.md", text.replace(/snoozed-.*\n/g, ""));
+    expect(Object.hasOwn(plain, "snoozedUntil")).toBe(false);
+    expect(Object.hasOwn(plain, "snoozedFrom")).toBe(false);
+  });
+
+  test.each([
+    ["an unparseable snoozed-until", "snoozed-until: next week", "snoozed-until must be an ISO date-time"],
+    ["a non-string snoozed-until", "snoozed-until: 12", "snoozed-until must be an ISO date-time"],
+    ["an impossible snoozed-until", 'snoozed-until: "2026-13-40T00:00:00Z"', "snoozed-until must be an ISO date-time"],
+    ["a snoozed-from that is not dispatchable", "snoozed-from: in-progress", 'snoozed-from "in-progress" is not one of idea, spec-filed, implemented, merged'],
+    ["a blocked snoozed-from", "snoozed-from: blocked", 'snoozed-from "blocked" is not one of'],
+    ["an empty snoozed-until", "snoozed-until:", "snoozed-until must be an ISO date-time"],
+    ["a null snoozed-from", "snoozed-from: null", "snoozed-from null is not one of"],
+    ["a snoozed-until without a time", "snoozed-until: 2026-12-11", "snoozed-until must be an ISO date-time with a time and zone"],
+    ["a snoozed-until without a zone", 'snoozed-until: "2026-12-11T09:00:00"', "snoozed-until must be an ISO date-time"],
+  ])("reports %s as a frontmatter error naming the field", (_name, line, message) => {
+    const text = `---
+title: "Parked"
+project: alpha
+state: blocked
+next-actor: owner
+next-step: "Owner: unblock"
+updated: 2026-07-01
+${line}
+---
+`;
+    const item = parseItemFileText("items/parked.md", text);
+    expect(item.frontmatterErrors?.join("; ")).toContain(message);
+  });
+
   test("throws on missing frontmatter block", () => {
     expect(() => parseItemFileText("items/broken.md", "no frontmatter here")).toThrow();
   });

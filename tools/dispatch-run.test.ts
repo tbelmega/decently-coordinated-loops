@@ -332,7 +332,8 @@ describe("tick", () => {
     expect(runTick(b.deps(), { host: HOST, init: true })).toBe(0);
 
     const claim = sh(b.clone, ["show", "--name-only", "--format=%s", "HEAD"]).split("\n");
-    expect(claim).toEqual([`Dispatch a to ${HOST}/claude`, "", "BOARD.md", "items/a.md"]);
+    // The claim commit carries the claim's journal line along.
+    expect(claim).toEqual([`Dispatch a to ${HOST}/claude`, "", "BOARD.md", "dispatch-journal.jsonl", "items/a.md"]);
     const after = b.read("items/a.md");
     const added = after.split("\n").filter((line) => !before.split("\n").includes(line));
     expect(added).toEqual([
@@ -493,7 +494,10 @@ describe("tick", () => {
     expect(runTick(b.deps({ now: () => new Date() }), { host: HOST })).toBe(0);
     const state = readState(b.statePath)!;
     expect(state.entries.map((e) => [e.slug, e.resumes])).toEqual([["a", 1]]);
-    expect(lines(b.out, "SKIP b ")).toEqual([expect.stringContaining("reason=quiet period")]);
+    // b's run ended in a hold, so b is snoozed rather than taken again; a is not touched.
+    expect(b.item("b").snoozedUntil).toBeDefined();
+    expect(b.item("a").snoozedUntil).toBeUndefined();
+    expect(lines(b.out, "SKIP b ")).toEqual([]);
   });
 
   test("cleanup never overwrites an item another claim took over", () => {
@@ -715,6 +719,399 @@ describe("review fixes", () => {
   });
 });
 
+/** An item text with a `links:` block added to its frontmatter. */
+function withLinks(text: string, links: Record<string, string>): string {
+  const block = Object.entries(links).map(([key, value]) => `  ${key}: ${JSON.stringify(value)}`).join("\n");
+  return text.replace(/\n---\n/, `\nlinks:\n${block}\n---\n`);
+}
+
+const BLOCKED = { state: "blocked", "next-actor": "owner", awaiting: "unblock", "next-step": "Owner: unblock." };
+
+function journal(b: Board): Record<string, unknown>[] {
+  return b.read("dispatch-journal.jsonl").trim().split("\n").map((line) => JSON.parse(line));
+}
+
+describe("snooze and revival", () => {
+  test("a verify run that ends in a hold is snoozed for snoozeDays and not taken again before then", () => {
+    const b = board({ a: itemText("a") });
+    expect(runTick(b.deps(), { host: HOST, init: true })).toBe(0);
+    b.push((session) => b.fx.write(session, "items/a.md", b.fx.read(session, "items/a.md").replace(/\n$/, "\n- 2026-11-22: Held: not deployed yet (dispatch d-00000001).\n")), "Hold");
+    b.fake.update((s) => s.threads.forEach((t) => (t.status = "completed")));
+    const now = new Date(Date.now() + LATER);
+    expect(runTick(b.deps({ now: () => now }), { host: HOST })).toBe(0);
+    const item = b.item("a");
+    expect(item.snoozedUntil).toBe(new Date(now.getTime() + 7 * 86_400_000).toISOString());
+    expect(item.state).toBe("merged");
+    expect(item.snoozedFrom).toBeUndefined();
+    expect(b.read("items/a.md")).toContain("Snoozed by central dispatch until");
+    expect(readState(b.statePath)!.entries).toEqual([]);
+    expect(b.fake.read().threads).toHaveLength(1);
+    const events = journal(b);
+    expect(events.map((e) => e.id)).toEqual(["d-00000001:claimed", "d-00000001:outcome"]);
+    expect(events[1]).toMatchObject({ result: "hold", stateBefore: "merged", stateAfter: "merged", snoozedUntil: item.snoozedUntil });
+
+    // Six days later it is still snoozed; the plan says so.
+    const later = new Date(now.getTime() + 6 * 86_400_000);
+    expect(runTick(b.deps({ now: () => later }), { host: HOST })).toBe(0);
+    expect(b.fake.read().threads).toHaveLength(1);
+    b.out.length = 0;
+    expect(runPlan(b.deps({ now: () => later }), { host: HOST })).toBe(0);
+    expect(lines(b.out, "INELIGIBLE a ")).toEqual([`INELIGIBLE a project=${HOUSEHOLD} reason=snoozed until ${item.snoozedUntil}`]);
+    // Once it has ended the item is verified again.
+    expect(runTick(b.deps({ now: () => new Date(now.getTime() + 8 * 86_400_000) }), { host: HOST })).toBe(0);
+    expect(b.fake.read().threads).toHaveLength(2);
+  });
+
+  test("a build parked by dispatch remembers the state before the claim, never in-progress", () => {
+    const b = board({ a: withLinks(itemText("a", { state: "spec-filed", assignee: "-" }), { spec: "docs/a.md" }) });
+    expect(runTick(b.deps(), { host: HOST, init: true })).toBe(0);
+    expect(b.item("a").state).toBe("in-progress");
+    b.fake.update((s) => (s.threads[0]!.status = "completed"));
+    expect(runTick(b.deps(), { host: HOST })).toBe(0);
+    b.fake.update((s) => (s.threads[0]!.status = "completed"));
+    expect(runTick(b.deps(), { host: HOST })).toBe(0);
+    const item = b.item("a");
+    expect([item.state, item.snoozedFrom]).toEqual(["blocked", "spec-filed"]);
+    expect(item.snoozedUntil).toBeDefined();
+    expect(journal(b).at(-1)).toMatchObject({ id: "d-00000001:outcome", result: "parked", stateBefore: "spec-filed", stateAfter: "blocked", snoozedUntil: item.snoozedUntil });
+  });
+
+  test("a run that parks its own item is snoozed with the state before the claim", () => {
+    const b = board({ a: withLinks(itemText("a", { state: "spec-filed", assignee: "-" }), { spec: "docs/a.md" }) });
+    expect(runTick(b.deps(), { host: HOST, init: true })).toBe(0);
+    b.push((session) => {
+      const text = b.fx
+        .read(session, "items/a.md")
+        .replace(/^state: .*$/m, "state: blocked")
+        .replace(/^next-actor: .*$/m, "next-actor: owner\nawaiting: unblock")
+        .replace(/\n$/, "\n- 2026-11-22: Blocked on a product question (dispatch d-00000001).\n");
+      b.fx.write(session, "items/a.md", text);
+    }, "Park");
+    b.fake.update((s) => (s.threads[0]!.status = "completed"));
+    expect(runTick(b.deps(), { host: HOST })).toBe(0);
+    const item = b.item("a");
+    expect([item.state, item.snoozedFrom, item.nextActor]).toEqual(["blocked", "spec-filed", "owner"]);
+    expect(journal(b).at(-1)).toMatchObject({ result: "parked", stateBefore: "spec-filed", stateAfter: "blocked" });
+  });
+
+  test("an expired blocked item is revived in the revival step and dispatched in the same tick", () => {
+    const b = board({ a: itemText("a", { ...BLOCKED, "snoozed-until": "2026-11-01T00:00:00.000Z", "snoozed-from": "merged" }) });
+    expect(runTick(b.deps(), { host: HOST, init: true })).toBe(0);
+    expect(b.out).toContain("REVIVE a to=merged");
+    const item = b.item("a");
+    expect([item.state, item.nextActor, item.awaiting, item.snoozedUntil, item.snoozedFrom]).toEqual(["merged", "agent", undefined, undefined, undefined]);
+    expect(item.nextStep).toBe("Revived after snooze; resume from merged");
+    expect(b.read("items/a.md")).toContain("Revived from blocked to merged by central dispatch after snooze.");
+    expect(b.commits()).toContain("Revive a from blocked after snooze");
+    // The revival commit does not start a quiet period: the item is verified in this tick.
+    expect(readState(b.statePath)!.entries.map((e) => [e.slug, e.kind])).toEqual([["a", "verify"]]);
+    expect(journal(b).map((e) => e.event)).toEqual(["revived", "claimed"]);
+  });
+
+  test("a revival happens even when nothing is claimed for the item", () => {
+    const b = board({ a: withLinks(itemText("a", { ...BLOCKED, autonomy: "supervised", "snoozed-from": "spec-filed" }), { spec: "docs/a.md" }) });
+    expect(runTick(b.deps(), { host: HOST, init: true })).toBe(0);
+    expect(b.item("a").state).toBe("spec-filed");
+    expect(readState(b.statePath)!.entries).toEqual([]);
+    expect(journal(b)).toEqual([expect.objectContaining({ event: "revived", slug: "a", from: "blocked", to: "spec-filed" })]);
+  });
+
+  test("a block without snoozed-from is never revived, whatever its age, deadline or links", () => {
+    const b = board({
+      old: withLinks(itemText("old", BLOCKED), { spec: "docs/old.md", "head-sha": "0123456789abcdef0123456789abcdef01234567" }),
+      expired: itemText("expired", { ...BLOCKED, "snoozed-until": "2026-11-01T00:00:00.000Z" }),
+      dropped: itemText("dropped", { state: "dropped", "next-actor": "agent" }),
+    });
+    expect(runTick(b.deps(), { host: HOST, init: true })).toBe(0);
+    expect(["old", "expired", "dropped"].map((slug) => b.item(slug).state)).toEqual(["blocked", "blocked", "dropped"]);
+    expect(lines(b.out, "REVIVE ")).toEqual([]);
+  });
+
+  test("deleting snoozed-until on a parked item revives it at the next tick", () => {
+    const b = board({ a: itemText("a", { ...BLOCKED, "snoozed-until": "2099-01-01T00:00:00.000Z", "snoozed-from": "merged" }) });
+    expect(runTick(b.deps(), { host: HOST, init: true })).toBe(0);
+    expect(b.item("a").state).toBe("blocked");
+    b.push((session) => b.fx.write(session, "items/a.md", b.fx.read(session, "items/a.md").replace(/snoozed-until: .*\n/, "")), "Unsnooze");
+    expect(runTick(b.deps(), { host: HOST })).toBe(0);
+    expect(b.out).toContain("REVIVE a to=merged");
+  });
+
+  test("a snooze field the owner edits during the run is not overwritten at cleanup", () => {
+    const b = board({ a: itemText("a") });
+    expect(runTick(b.deps(), { host: HOST, init: true })).toBe(0);
+    b.push((session) => {
+      const text = b.fx
+        .read(session, "items/a.md")
+        .replace(/\nupdated: (.*)\n/, '\nupdated: $1\nsnoozed-until: "2099-01-01T00:00:00.000Z"\n')
+        .replace(/\n$/, "\n- 2026-11-22: Held: not deployed yet (dispatch d-00000001).\n");
+      b.fx.write(session, "items/a.md", text);
+    }, "Owner snoozes during the run");
+    b.fake.update((s) => s.threads.forEach((t) => (t.status = "completed")));
+    expect(runTick(b.deps(), { host: HOST })).toBe(0);
+    expect(b.item("a").snoozedUntil).toBe("2099-01-01T00:00:00.000Z");
+    expect(readState(b.statePath)!.entries).toEqual([]);
+    expect(journal(b).at(-1)).toMatchObject({ result: "hold" });
+  });
+
+  test("a pause published while a revival is being pushed wins over the revival", () => {
+    const b = board({ a: itemText("a", { ...BLOCKED, "snoozed-from": "merged" }) });
+    let paused = false;
+    const beforePush = () => {
+      if (paused) return;
+      paused = true;
+      b.push((session) => b.fx.write(session, "dispatch-control.json", `${JSON.stringify({ paused: false, pausedProjects: [HOUSEHOLD], note: "" })}\n`), "Pause the project");
+    };
+    expect(runTick(b.deps({ beforePush }), { host: HOST, init: true })).toBe(0);
+    expect(paused).toBe(true);
+    expect(b.item("a").state).toBe("blocked");
+    expect(b.commits()).not.toContain("Revive a from blocked after snooze");
+  });
+
+  test("an advance whose item sync already moved off the active board keeps its destination state", () => {
+    const b = board({ a: itemText("a") });
+    expect(runTick(b.deps(), { host: HOST, init: true })).toBe(0);
+    b.push((session) => {
+      const text = b.fx
+        .read(session, "items/a.md")
+        .replace(/^state: .*$/m, "state: tested")
+        .replace(/\n$/, "\n- 2026-11-22: Verified on dev (dispatch d-00000001).\n");
+      sh(session, ["rm", "-q", "items/a.md"]);
+      mkdirSync(join(session, "for-delivery"), { recursive: true });
+      b.fx.write(session, "for-delivery/a.md", text);
+    }, "Verify and move");
+    b.fake.update((s) => s.threads.forEach((t) => (t.status = "completed")));
+    expect(runTick(b.deps(), { host: HOST })).toBe(0);
+    expect(readState(b.statePath)!.entries).toEqual([]);
+    expect(journal(b).at(-1)).toMatchObject({ id: "d-00000001:outcome", result: "advanced", stateBefore: "merged", stateAfter: "tested" });
+  });
+
+  /** The entry as a tick left it that stopped after the handshake, before the work. */
+  function unsent(b: Board): void {
+    const state = JSON.parse(readFileSync(b.statePath, "utf8"));
+    state.entries[0].phase = "started";
+    writeFileSync(b.statePath, JSON.stringify(state));
+  }
+
+  function addField(b: Board, line: string, message = "Owner edits the item"): void {
+    b.push((session) => b.fx.write(session, "items/a.md", b.fx.read(session, "items/a.md").replace(/^(updated: .*)$/m, `$1\n${line}`)), message);
+  }
+
+  const BUILD = withLinks(itemText("a", { state: "spec-filed", assignee: "-" }), { spec: "docs/a.md" });
+
+  test("a snooze published before a claim retry stops the claim, also where the clone cannot fast-forward", () => {
+    const b = board({ a: itemText("a") });
+    let published = false;
+    const beforePush = () => {
+      if (published) return;
+      published = true;
+      b.push((session) => b.fx.write(session, "items/a.md", b.fx.read(session, "items/a.md").replace(/^(updated: .*)$/m, '$1\nsnoozed-until: "2099-01-01T00:00:00.000Z"')), "Snooze");
+      writeFileSync(join(b.clone, "stray.txt"), "keeps the clone from fast-forwarding\n");
+    };
+    runTick(b.deps({ beforePush }), { host: HOST, init: true });
+    expect(published).toBe(true);
+    expect(sh(b.fx.clone("check"), ["log", "--format=%s"])).not.toContain("Dispatch a");
+    expect(readState(b.statePath)!.entries).toEqual([]);
+  });
+
+  /** Runs `then` after each status request to T3 Code has been answered. */
+  function afterShow(deps: RunDeps, then: (nth: number) => void): RunDeps {
+    let shows = 0;
+    const run: Remote["run"] = (route, words, options) => {
+      const result = deps.remote!.run(route, words, options);
+      if (words.includes("show")) then(++shows);
+      return result;
+    };
+    return { ...deps, remote: { run } };
+  }
+
+  test("a snooze published while T3 Code answers the status request before the last fetch stops the work", () => {
+    const b = board({ a: itemText("a") });
+    const deps = afterShow(b.deps(), (nth) => nth === 1 && addField(b, 'snoozed-until: "2099-01-01T00:00:00.000Z"', "Snooze"));
+    expect(runTick(deps, { host: HOST, init: true })).toBe(0);
+    expect(b.fake.read().threads[0]!.messages).toHaveLength(1);
+    expect(b.item("a").snoozedUntil).toBe("2099-01-01T00:00:00.000Z");
+  });
+
+  test("a thread whose mode changes while the clone is fetched gets no work", () => {
+    const b = board({ a: itemText("a") });
+    const deps = afterShow(b.deps(), (nth) => nth === 1 && b.fake.update((s) => (s.threads[0]!.runtimeMode = "full-access")));
+    expect(runTick(deps, { host: HOST, init: true })).toBe(1);
+    expect(b.fake.read().threads[0]!.messages).toHaveLength(1);
+    expect(lines(b.out, "MODE a ")).toHaveLength(1);
+  });
+
+  test("a claim is not written onto an item that became a revivable block where the clone cannot fast-forward", () => {
+    const b = board({ a: itemText("a") });
+    let published = false;
+    const beforePush = () => {
+      if (published) return;
+      published = true;
+      b.push((session) => b.fx.write(session, "items/a.md", itemText("a", { ...BLOCKED, "snoozed-from": "merged" })), "Block");
+      writeFileSync(join(b.clone, "stray.txt"), "keeps the clone from fast-forwarding\n");
+    };
+    runTick(b.deps({ beforePush }), { host: HOST, init: true });
+    expect(published).toBe(true);
+    expect(sh(b.fx.clone("check"), ["log", "--format=%s"])).not.toContain("Dispatch a");
+    expect(readState(b.statePath)!.entries).toEqual([]);
+  });
+
+  test("a block the run publishes while dispatch is parking it is snoozed as the run's own park", () => {
+    const b = board({ a: BUILD });
+    expect(runTick(b.deps(), { host: HOST, init: true })).toBe(0);
+    b.fake.update((s) => (s.threads[0]!.status = "completed"));
+    expect(runTick(b.deps(), { host: HOST })).toBe(0);
+    b.fake.update((s) => (s.threads[0]!.status = "completed"));
+    let published = false;
+    const beforePush = () => {
+      if (published) return;
+      published = true;
+      b.push((session) => {
+        const text = b.fx
+          .read(session, "items/a.md")
+          .replace(/^state: .*$/m, "state: blocked")
+          .replace(/^next-actor: .*$/m, "next-actor: owner\nawaiting: decide")
+          .replace(/\n$/, "\n- 2026-11-22: Needs a decision (dispatch d-00000001).\n");
+        b.fx.write(session, "items/a.md", text);
+      }, "Own block");
+    };
+    expect(runTick(b.deps({ beforePush }), { host: HOST })).toBe(0);
+    expect(published).toBe(true);
+    const item = b.item("a");
+    expect([item.state, item.awaiting, item.snoozedFrom]).toEqual(["blocked", "decide", "spec-filed"]);
+    expect(journal(b).at(-1)).toMatchObject({ result: "parked", stateAfter: "blocked", snoozedUntil: item.snoozedUntil });
+  });
+
+  test("deleting the snooze of a held item makes it eligible at once, without a quiet period", () => {
+    const held = itemText("a", { "snoozed-until": "2099-01-01T00:00:00.000Z" });
+    const now = () => new Date();
+    const b = board({ a: held, c: held.replaceAll("of a", "of c") });
+    const without = (text: string) => text.replace(/snoozed-until: .*\n/, "");
+    b.push((session) => b.fx.write(session, "items/a.md", without(b.fx.read(session, "items/a.md")).replace(/^updated: .*$/m, "updated: 2026-11-21")), "Unsnooze");
+    // A commit that also changes something else keeps its quiet period.
+    b.push((session) => b.fx.write(session, "items/c.md", `${without(b.fx.read(session, "items/c.md"))}- 2026-11-21: Still working on it.\n`), "Unsnooze and edit");
+    expect(runTick(b.deps({ now }), { host: HOST, init: true })).toBe(0);
+    expect(readState(b.statePath)!.entries.map((e) => e.slug)).toEqual(["a"]);
+  });
+
+  test("a journal that is not valid UTF-8 is left byte for byte, and dispatch goes on", () => {
+    const b = board({ a: itemText("a") });
+    const bytes = Buffer.concat([Buffer.from("{"), Buffer.from([0xff]), Buffer.from("}\n")]);
+    b.push((session) => writeFileSync(join(session, "dispatch-journal.jsonl"), bytes), "Damage");
+    expect(runTick(b.deps(), { host: HOST, init: true })).toBe(0);
+    expect(readFileSync(join(b.clone, "dispatch-journal.jsonl")).equals(bytes)).toBe(true);
+    expect(lines(b.out, "WARN journal: ")).not.toEqual([]);
+    expect(b.item("a").assignee).toBe("claude");
+  });
+
+  test.each(["started", "running"])("the end of a %s run never publishes what an item replaced by a symlink points at", (phase) => {
+    const b = board({ a: itemText("a") });
+    expect(runTick(b.deps(), { host: HOST, init: true })).toBe(0);
+    if (phase === "started") unsent(b);
+    b.fake.update((s) => (s.threads[0]!.status = "completed"));
+    const secret = join(mkdtempSync(join(tmpdir(), "dcl-secret-")), "secret.md");
+    writeFileSync(secret, itemText("a", { state: "PRIVATE-VALUE" }));
+    b.push((session) => {
+      rmSync(join(session, "items/a.md"));
+      symlinkSync(secret, join(session, "items/a.md"));
+    }, "Link");
+    expect(runTick(b.deps(), { host: HOST })).toBe(0);
+    expect(readState(b.statePath)!.entries).toEqual([]);
+    expect(b.out.join("\n")).not.toContain("PRIVATE-VALUE");
+    expect(journal(b).at(-1)).toMatchObject({ id: "d-00000001:outcome", stateAfter: "" });
+  });
+
+  test("a malformed snooze keeps an unstarted build's claim until it is corrected, then the build is released", () => {
+    const b = board({ a: BUILD });
+    expect(runTick(b.deps(), { host: HOST, init: true })).toBe(0);
+    unsent(b);
+    addField(b, "snoozed-until: soon");
+    expect(runTick(b.deps(), { host: HOST })).toBe(0);
+    expect(lines(b.out, "WARN release a: ")).toHaveLength(1);
+    expect(b.read("items/a.md")).toContain("snoozed-until: soon");
+    const kept = readState(b.statePath)!;
+    expect(kept.entries.map((e) => e.slug)).toEqual(["a"]);
+    // Nothing ended, so the worker is not cooled down and no outcome is journaled.
+    expect(kept.cooldowns).toEqual({});
+    expect(journal(b).map((e) => e.event)).toEqual(["claimed"]);
+    b.push((session) => b.fx.write(session, "items/a.md", b.fx.read(session, "items/a.md").replace("snoozed-until: soon", 'snoozed-until: "2099-01-01T00:00:00.000Z"')), "Correct it");
+    expect(runTick(b.deps(), { host: HOST })).toBe(0);
+    expect([b.item("a").state, b.item("a").snoozedUntil]).toEqual(["spec-filed", "2099-01-01T00:00:00.000Z"]);
+    expect(readState(b.statePath)!.entries).toEqual([]);
+    expect(journal(b).at(-1)).toMatchObject({ result: "released", stateBefore: "spec-filed", stateAfter: "spec-filed" });
+  });
+
+  test.each(["started", "running"])("an item whose YAML no longer parses does not stop the tick of a %s run", (phase) => {
+    const b = board({ a: BUILD, b: itemText("b") }, {}, { slots: 1 });
+    expect(runTick(b.deps({ now: () => new Date(Date.now() + LATER) }), { host: HOST, init: true })).toBe(0);
+    const slug = readState(b.statePath)!.entries[0]!.slug;
+    if (phase === "started") unsent(b);
+    b.fake.update((s) => (s.threads[0]!.status = "completed"));
+    b.push((session) => b.fx.write(session, `items/${slug}.md`, b.fx.read(session, `items/${slug}.md`).replace(/^(updated: .*)$/m, '$1\nsnoozed-until: "2099')), "Break it");
+    expect(runTick(b.deps(), { host: HOST })).toBe(0);
+    expect(readState(b.statePath)!.entries.map((e) => e.slug)).toEqual([slug]);
+    expect(journal(b).map((e) => e.event)).toEqual(["claimed"]);
+  });
+
+  test("a malformed snooze on a run that must be parked does not stop the tick", () => {
+    const b = board({ a: BUILD });
+    expect(runTick(b.deps(), { host: HOST, init: true })).toBe(0);
+    b.fake.update((s) => (s.threads[0]!.status = "completed"));
+    expect(runTick(b.deps(), { host: HOST })).toBe(0);
+    b.fake.update((s) => (s.threads[0]!.status = "completed"));
+    addField(b, "snoozed-until: soon");
+    b.push((session) => b.fx.write(session, "items/b.md", itemText("b")), "Another item");
+    expect(runTick(b.deps(), { host: HOST })).toBe(0);
+    expect(lines(b.out, "WARN park a: ")).toHaveLength(1);
+    expect(b.item("a").state).toBe("in-progress");
+    expect(readState(b.statePath)!.entries.map((e) => e.slug)).toEqual(["a", "b"]);
+    b.push((session) => b.fx.write(session, "items/a.md", b.fx.read(session, "items/a.md").replace("snoozed-until: soon\n", "")), "Correct it");
+    expect(runTick(b.deps(), { host: HOST })).toBe(0);
+    expect([b.item("a").state, b.item("a").snoozedFrom]).toEqual(["blocked", "spec-filed"]);
+  });
+
+  test("a build run that puts its item back to the state before the claim ends in a hold", () => {
+    const b = board({ a: BUILD });
+    expect(runTick(b.deps(), { host: HOST, init: true })).toBe(0);
+    b.push((session) => {
+      const text = b.fx.read(session, "items/a.md").replace(/^state: .*$/m, "state: spec-filed").replace(/\n$/, "\n- 2026-11-22: Not started (dispatch d-00000001).\n");
+      b.fx.write(session, "items/a.md", text);
+    }, "Put back");
+    b.fake.update((s) => (s.threads[0]!.status = "completed"));
+    expect(runTick(b.deps(), { host: HOST })).toBe(0);
+    expect(b.item("a").snoozedUntil).toBeDefined();
+    expect(journal(b).at(-1)).toMatchObject({ result: "hold", stateAfter: "spec-filed" });
+  });
+
+  test("a journal larger than a subprocess buffer keeps its history when appended to", () => {
+    const old = `${JSON.stringify({ id: "d-0000ffff:claimed", event: "claimed", ts: "2026-11-01T00:00:00.000Z", token: "d-0000ffff", slug: "old", project: HOUSEHOLD, kind: "verify", worker: HOST, lane: "claude", executor: "t3", state: "merged" })}\n`;
+    const big = old.repeat(Math.ceil((5 * 1024 * 1024) / old.length));
+    const b = board({ a: itemText("a") }, {}, { files: { "dispatch-journal.jsonl": big } });
+    expect(runTick(b.deps(), { host: HOST, init: true })).toBe(0);
+    const text = b.read("dispatch-journal.jsonl");
+    expect(text.startsWith(big)).toBe(true);
+    expect(text.slice(big.length)).toContain('"id":"d-00000001:claimed"');
+  });
+
+  test("a remote that refuses the journal still takes the board write alone", () => {
+    const b = board({ a: itemText("a") });
+    const hook = join(b.fx.origin, "hooks", "pre-receive");
+    writeFileSync(hook, `#!/bin/sh\nwhile read old new ref; do\n  if git diff --name-only "$old" "$new" | grep -q '^dispatch-journal.jsonl$'; then echo "rejected: no journal here" >&2; exit 1; fi\ndone\n`);
+    chmodSync(hook, 0o755);
+    expect(runTick(b.deps(), { host: HOST, init: true })).toBe(0);
+    expect(lines(b.out, "WARN journal: ")).not.toEqual([]);
+    expect(b.item("a").assignee).toBe("claude");
+    expect(readState(b.statePath)!.entries.map((e) => e.slug)).toEqual(["a"]);
+  });
+
+  test("a journal that cannot be written warns and never stops dispatch", () => {
+    const b = board({ a: itemText("a") }, {}, { files: { "dispatch-journal.jsonl/blocker": "a directory where the journal goes\n" } });
+    expect(runTick(b.deps(), { host: HOST, init: true })).toBe(0);
+    expect(lines(b.out, "WARN journal: ")).not.toEqual([]);
+    expect(b.item("a").assignee).toBe("claude");
+    expect(readState(b.statePath)!.entries.map((e) => e.slug)).toEqual(["a"]);
+  });
+});
+
 describe("pause, resume and status", () => {
   test("pause and resume commit only the control file; a paused tick starts nothing", () => {
     const b = board({ a: itemText("a") });
@@ -815,8 +1212,9 @@ describe("scheduled hunts", () => {
     const slot = join(b.localHome, "work", "household-app", ".worktrees", `${HOST}-hunter-1`);
     expect(hunt.messages[1]!.text).toContain(`Work in the permanent slot ${slot}: central dispatch reserved it for this firing.`);
     expect(hunt.messages[1]!.text).toContain("firing row");
-    // Only the verify claim was committed; the hunt wrote nothing to the board.
+    // Only the verify claim and the journal were committed; the hunt wrote no item.
     expect(b.commits().filter((subject) => subject.startsWith("Dispatch "))).toEqual([`Dispatch v to ${HOST}/claude`]);
+    expect(b.commits()[0]).toBe("Record central dispatch activity");
     expect(sh(b.clone, ["status", "--porcelain"])).toBe("");
     const state = readState(b.statePath)!;
     expect(state.entries.map((e) => [e.slug, e.kind, e.phase])).toEqual([
@@ -839,7 +1237,10 @@ describe("scheduled hunts", () => {
     expect(runTick(b.deps(), { host: HOST })).toBe(0);
     expect(lines(b.out, `OBSERVE hunt:${HOUSEHOLD} `)).toEqual([`OBSERVE hunt:${HOUSEHOLD} drop (the hunt thread ended)`]);
     expect(readState(b.statePath)!.entries.map((e) => e.slug)).toEqual(["v"]);
-    expect(sh(b.clone, ["rev-parse", "HEAD"])).toBe(head);
+    // Only the journal changed: the hunt's outcome.
+    expect(sh(b.clone, ["diff", "--name-only", head, "HEAD"])).toBe("dispatch-journal.jsonl");
+    expect(b.read("dispatch-journal.jsonl")).toContain('"id":"d-00000002:outcome"');
+    expect(b.read("dispatch-journal.jsonl")).toContain('"result":"completed"');
     expect(b.read("items/v.md")).toBe(itemBefore);
     expect(b.fake.read().threads).toHaveLength(2);
     expect(lines(b.out, `SKIP hunt:${HOUSEHOLD} `)).toEqual([expect.stringMatching(new RegExp(`^SKIP hunt:${HOUSEHOLD} kind=hunt project=${HOUSEHOLD} lane=hunter reason=not due until .* \\(every 5h\\)$`))]);

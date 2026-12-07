@@ -130,8 +130,13 @@ export interface PlannedWrite {
   message: string;
 }
 
-/** Reads a repository-relative path from the upstream tree, or null when it is absent. */
-export type Reader = (path: string) => string | null;
+/** Reads a repository-relative path from the upstream tree: null when it is absent there;
+ * throws `TreeReadError` for a file that exists but could not be read whole. With `exact`,
+ * also for one that is not UTF-8, whose bytes would change if the text were written back. */
+export type Reader = (path: string, exact?: boolean) => string | null;
+
+/** A file in the upstream tree that could not be read whole; the write then fails as an error. */
+export class TreeReadError extends Error {}
 
 export type WriteOutcome =
   /** The write is pushed. `behind` when the checkout could not be fast-forwarded to it. */
@@ -157,17 +162,31 @@ export interface WriteOptions {
 
 const SAFE_PATH = /^(?!\/)(?!(?:.*\/)?\.\.?(?:\/|$))[A-Za-z0-9._/-]+$/;
 
+/** The largest file a decision reads whole; files that grow (the dispatch journal) stay far
+ * below it, and the default subprocess buffer of a few MiB does not. */
+const READ_MAX_BYTES = 512 * 1024 * 1024;
+
 function treeReader(root: string, commit: string): { read: Reader; mode(path: string): string | null } {
+  const mode = (path: string): string | null => {
+    const listed = git(root, ["ls-tree", commit, "--", path]);
+    if (!listed.ok) throw new TreeReadError(`could not list ${path} at ${commit.slice(0, 12)}: ${listed.err || "git ls-tree failed"}`);
+    if (!listed.out) return null;
+    return listed.out.split(/\s/)[0]!;
+  };
   return {
-    read(path) {
-      const shown = spawnSync("git", ["-C", root, "cat-file", "blob", `${commit}:${path}`], { encoding: "utf8", timeout: GIT_TIMEOUT_MS });
-      return shown.status === 0 ? shown.stdout : null;
+    // Null only for a path absent from the tree: a file that exists but cannot be read whole
+    // throws, so no decision mistakes a failed read for an empty file.
+    read(path, exact = false) {
+      const shown = spawnSync("git", ["-C", root, "cat-file", "blob", `${commit}:${path}`], { timeout: GIT_TIMEOUT_MS, maxBuffer: READ_MAX_BYTES });
+      if (shown.status === 0) {
+        const text = shown.stdout.toString("utf8");
+        if (exact && !Buffer.from(text).equals(shown.stdout)) throw new TreeReadError(`${path} is not valid UTF-8`);
+        return text;
+      }
+      if (mode(path) === null) return null;
+      throw new TreeReadError(`could not read ${path} at ${commit.slice(0, 12)}: ${shown.error?.message ?? (shown.stderr?.toString("utf8") || "git cat-file failed").trim()}`);
     },
-    mode(path) {
-      const listed = git(root, ["ls-tree", commit, "--", path]);
-      if (!listed.ok || !listed.out) return null;
-      return listed.out.split(/\s/)[0]!;
-    },
+    mode,
   };
 }
 
@@ -210,11 +229,23 @@ export function boardWrite(root: string, decide: (read: Reader) => PlannedWrite 
     const base = git(root, ["rev-parse", upstream.trackingRef]);
     if (!base.ok) return { status: "error", detail: base.err };
     const tree = treeReader(root, base.out);
-    const write = decide(tree.read);
+    let write: PlannedWrite | null;
+    try {
+      write = decide(tree.read);
+    } catch (error) {
+      if (!(error instanceof TreeReadError)) throw error;
+      return { status: "error", detail: error.message };
+    }
     if (!write) return { status: attempt === 1 ? "nothing" : "dropped" };
     for (const path of Object.keys(write.files)) {
       if (!SAFE_PATH.test(path)) return { status: "error", detail: `refusing to write the unsafe path ${path}` };
-      const mode = tree.mode(path);
+      let mode: string | null;
+      try {
+        mode = tree.mode(path);
+      } catch (error) {
+        if (!(error instanceof TreeReadError)) throw error;
+        return { status: "error", detail: error.message };
+      }
       if (mode !== null && mode !== "100644") return { status: "error", detail: `refusing to write ${path}: not a regular file upstream` };
     }
     const commit = commitOnto(root, base.out, write);

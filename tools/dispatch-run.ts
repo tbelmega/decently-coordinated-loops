@@ -25,12 +25,12 @@
 // - A claim is decided from a freshly planned board after every rejected push; cleanup
 //   writes check ownership on the state they are about to change.
 import { randomBytes } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
-import { activeClaimToken, applyItemEdit, readClaimFields, type ClaimFieldValues } from "./claim.ts";
+import { activeClaimToken, applyItemEdit, readClaimFields, type ClaimFieldValues, type ItemEdit } from "./claim.ts";
 import { loadConfig, projectLifecycle, type LoopsConfig } from "./config.ts";
 import type { DispatchConfig, DispatchWorker } from "./dispatch-config.ts";
-import { boardWrite, git, repairClone, syncCheckout, type PlannedWrite, type Reader, type WriteOptions, type WriteOutcome } from "./dispatch-git.ts";
+import { boardWrite, git, repairClone, syncCheckout, TreeReadError, type PlannedWrite, type Reader, type WriteOptions, type WriteOutcome } from "./dispatch-git.ts";
 import {
   claimLog,
   claimTag,
@@ -41,11 +41,16 @@ import {
   parkNextStep,
   releaseLog,
   resumeMessage,
+  snoozeClearedLog,
+  snoozeLog,
   threadTitle,
   workMessage,
   type ParkedJob,
 } from "./dispatch-messages.ts";
+import { appendJournal, claimedEvent, JOURNAL_FILE, outcomeEvent, revivedEvent, type JournalEvent } from "./dispatch-journal.ts";
+import { cleanupSnooze, revivalLog, revivalNextStep, snoozeProblem, type RunResult } from "./dispatch-snooze.ts";
 import {
+  blockedRevival,
   decideHuntObservation,
   decideJobObservation,
   decideObservation,
@@ -85,7 +90,7 @@ import { loadArchiveDir, loadForDeliveryDir, parseItemFileText } from "./parse.t
 import { buildUniverse } from "./readiness.ts";
 import { expandHome } from "./registration.ts";
 import { replaceActiveRow } from "./render.ts";
-import type { ItemFile } from "./types.ts";
+import { CANONICAL_STATES, type ItemFile } from "./types.ts";
 
 const LOCK_FILE = ".loops-sync.lock";
 const IGNORE = [LOCK_FILE];
@@ -169,6 +174,20 @@ function localRepo(config: LoopsConfig, project: string, home: string | undefine
 
 function integrationBranchOf(config: LoopsConfig, project: string): string {
   return config.projects[project]?.integrationBranch ?? config.integrationBranch;
+}
+
+/** The commit subject of a revival; the quiet period does not count these commits, so a
+ * revived item can be dispatched in the cycle that revived it. */
+export function reviveSubject(slug: string): string {
+  return `Revive ${slug} from blocked after snooze`;
+}
+const REVIVE_SUBJECT_PATTERN = "^Revive .* from blocked after snooze$";
+
+/** True for a diff of an item that only deletes `snoozed-until` (and dates the edit): the
+ * owner asking for the item to be taken up at once, so it starts no quiet period. */
+function onlyUnsnoozes(diff: string): boolean {
+  const changed = diff.split("\n").slice(diff.split("\n").findIndex((line) => line.startsWith("@@"))).filter((line) => /^[+-]/.test(line));
+  return changed.some((line) => /^-["']?snoozed-until["']?\s*:/.test(line)) && changed.every((line) => /^(?:-["']?snoozed-until["']?|[+-]updated)\s*:/.test(line));
 }
 
 interface Board {
@@ -310,8 +329,11 @@ function buildContext(session: Session, workers: Workers, state: DispatchState, 
     control,
     now: deps.now(),
     lastCommitAt(path) {
-      const log = git(deps.root, ["log", "-1", "--format=%cI", "--", path]);
-      return log.ok && log.out ? new Date(log.out) : null;
+      const commits = ["log", "-1", "--invert-grep", `--grep=${REVIVE_SUBJECT_PATTERN}`];
+      const log = git(deps.root, [...commits, "--format=%cI", "--", path]);
+      if (!log.ok || !log.out) return null;
+      const diff = git(deps.root, [...commits, "--format=", "-p", "-U0", "--no-color", "--no-ext-diff", "--no-textconv", "--", path]);
+      return diff.ok && onlyUnsnoozes(diff.out) ? null : new Date(log.out);
     },
     workers: probed.map((p) => p.view),
     t3Project(host, project): T3Answer {
@@ -360,11 +382,50 @@ function itemPath(slug: string): string {
   return `items/${slug}.md`;
 }
 
+/** An item's file in the fetched tree. */
+interface BoardFile {
+  path: string;
+  text: string;
+  /** On the active board (items/), not moved out of it by sync. */
+  active: boolean;
+}
+
+type BoardRecord = BoardFile & { item: ItemFile };
+
+/** How a run ended, and the item edit that goes with it. */
+interface EndPlan {
+  result: RunResult;
+  edit?: ItemEdit & { message: string };
+}
+
+/** True while the checkout has these files as the fetched tree does. A decision made from the
+ * checkout holds for a write onto the fetched tree only then: a checkout that cannot be
+ * fast-forwarded lags behind it. */
+function checkoutCurrent(root: string, read: Reader, files: string[]): boolean {
+  return files.every((file) => {
+    const disk = join(root, file);
+    return read(file) === (existsSync(disk) ? readFileSync(disk, "utf8") : null);
+  });
+}
+
+/** The item's file as the fetched tree has it, in whichever folder sync has put it. A symlink
+ * there reads as its target's path, never as the file it points at, which the board's readers
+ * may not see. */
+function boardFile(read: Reader, slug: string): BoardFile | null {
+  for (const dir of ["items", "for-delivery", "archive"]) {
+    const path = `${dir}/${slug}.md`;
+    const text = read(path);
+    if (text !== null) return { path, text, active: dir === "items" };
+  }
+  return null;
+}
+
+/** The active item as the checkout has it. A symlink counts as no item, as above. */
 function observeItem(root: string, slug: string): ItemObservation {
   const path = join(root, itemPath(slug));
-  if (!existsSync(path)) return { location: "elsewhere" };
-  const text = readFileSync(path, "utf8");
   try {
+    if (!lstatSync(path).isFile()) return { location: "elsewhere" };
+    const text = readFileSync(path, "utf8");
     return { location: "items", item: parseItemFileText(itemPath(slug), text), text };
   } catch {
     return { location: "elsewhere" };
@@ -438,7 +499,7 @@ function decide(session: Session, entry: DispatchEntry, readOnly = false, starte
     if (job.kind === "job") entry.jobLog = job.job.log;
     return decideJobObservation({ entry, item, job });
   }
-  return decideObservation({ entry, item, thread: observeThread(session, entry), mode: session.dispatch.t3.mode });
+  return decideObservation({ entry, item, thread: observeThread(session, entry), mode: session.dispatch.t3.mode, now: session.deps.now() });
 }
 
 function describe(decision: ObserveDecision): string {
@@ -602,8 +663,25 @@ function huntLane(row: Rows[number]): string {
   return row.kind === "hunt" && row.lane ? ` lane=${row.lane}` : "";
 }
 
+/** How a run that dispatch did not end itself ended, read from the item. */
+function runResultOf(entry: DispatchEntry, record: BoardRecord | null, unreadable: boolean): RunResult {
+  if (unreadable) return "interrupted";
+  if (!record?.active) return "advanced";
+  // A build that puts its item back where the claim found it made no progress either.
+  if (record.item.state === entry.claimState || record.item.state === stateBefore(entry)) return "hold";
+  return record.item.state === "blocked" ? "parked" : "advanced";
+}
+
+/** The item's state before the claim; empty for a hunt, which claims none. */
+function stateBefore(entry: DispatchEntry): string {
+  return entry.kind === "hunt" ? "" : (entry.replaced.state ?? entry.claimState);
+}
+
 class Tick {
   private exitCode = 0;
+  /** Journal events not committed yet: those of starts and ends that changed no board file.
+   * They go into the next board commit, or their own commit at the end of the tick. */
+  private pendingJournal: JournalEvent[] = [];
   private stopReason: string | null = null;
   /** Items this tick already tried to claim, so a claim that turns out wrong is not retried. */
   private readonly attempted = new Set<string>();
@@ -697,6 +775,88 @@ class Tick {
     this.save();
   }
 
+  /** A board write that appends `events`, and any pending ones, to the journal in the same
+   * commit. The journal never stops a write: a journal that cannot be read whole is left as
+   * it is, and a write that fails or keeps being rejected with the journal in it is decided
+   * and made again without it; those events then stay missing (`WARN journal`). With `keep`,
+   * the events wait for a later commit when the write turns out to have nothing to change. */
+  private write(decide: (read: Reader) => PlannedWrite | null, events: () => JournalEvent[], keep: boolean): WriteOutcome {
+    let journal = true;
+    let included = false;
+    const attempt = () =>
+      boardWrite(
+        this.deps.root,
+        (read) => {
+          included = false;
+          const planned = decide(read);
+          if (!planned || !journal) return planned;
+          let existing: string | null;
+          try {
+            existing = read(JOURNAL_FILE, true);
+          } catch (error) {
+            if (!(error instanceof TreeReadError)) throw error;
+            this.deps.out(`WARN journal: ${error.message}; the journal is left as it is`);
+            journal = false;
+            return planned;
+          }
+          const appended = appendJournal(existing, [...this.pendingJournal, ...events()]);
+          if (appended.added === 0) return planned;
+          included = true;
+          return { ...planned, files: { ...planned.files, [JOURNAL_FILE]: appended.text } };
+        },
+        this.writeOptions(),
+      );
+    let outcome = attempt();
+    if ((outcome.status === "error" || outcome.status === "rejected") && included) {
+      this.deps.out(`WARN journal: the write with the journal ${outcome.status === "error" ? `failed (${outcome.detail})` : "kept being rejected"}; it is made again without the journal`);
+      journal = false;
+      outcome = attempt();
+    }
+    if (!journal) {
+      this.pendingJournal = [];
+      return outcome;
+    }
+    if (outcome.status === "pushed") this.pendingJournal = [];
+    else if (keep && (outcome.status === "nothing" || outcome.status === "dropped")) this.pendingJournal.push(...events());
+    return outcome;
+  }
+
+  /** Commits the journal events no board write took along. Failure is only reported. */
+  flushJournal(): void {
+    if (!this.pendingJournal.length) return;
+    const events = this.pendingJournal;
+    this.pendingJournal = [];
+    const outcome = boardWrite(
+      this.deps.root,
+      (read) => {
+        // A journal that cannot be read whole fails this write (TreeReadError), never replaced.
+        const appended = appendJournal(read(JOURNAL_FILE, true), events);
+        return appended.added ? { files: { [JOURNAL_FILE]: appended.text }, message: "Record central dispatch activity" } : null;
+      },
+      this.writeOptions(),
+    );
+    if (outcome.status === "pushed" || outcome.status === "nothing") this.deps.out(`WRITE journal ${outcome.status}`);
+    else this.deps.out(`WARN journal: ${outcome.status === "error" ? outcome.detail : `the write was ${outcome.status}`}; ${events.length} events stay missing`);
+  }
+
+  private claimedEventOf(entry: DispatchEntry): JournalEvent {
+    return claimedEvent({
+      ts: entry.claimedAt,
+      token: entry.token,
+      slug: entry.slug,
+      project: entry.project,
+      kind: entry.kind,
+      worker: entry.worker ?? "-",
+      lane: entry.lane,
+      executor: entry.executor ?? "t3",
+      state: stateBefore(entry),
+    });
+  }
+
+  private outcomeOf(entry: DispatchEntry, result: RunResult, stateAfter: string, ts: string, snoozedUntil?: string): JournalEvent {
+    return outcomeEvent({ ts, token: entry.token, slug: entry.slug, result, stateBefore: stateBefore(entry), stateAfter, ...(snoozedUntil ? { snoozedUntil } : {}) });
+  }
+
   report(outcome: WriteOutcome, what: string): void {
     if (outcome.status === "error") {
       this.deps.out(`ERROR=${what}: ${outcome.detail}`);
@@ -711,33 +871,87 @@ class Tick {
     return files;
   }
 
+  /** Ends an entry: the one write all three ends (release, park, finish) make. On every
+   * attempt `plan` decides, from the item's record in the fetched tree, how the run ended and
+   * which edit goes with it; the edit is made only while the claim is still the item's active
+   * one. The outcome goes to the journal with the state that record has (after the edit), and
+   * the entry is dropped. The entry stays, to be tried again next tick, when the write fails,
+   * when its item does not parse, or with `must` when the item cannot be edited as it is
+   * (frontmatter the owner has to correct): dropping it would strand the claim. */
+  private end(
+    entry: DispatchEntry,
+    what: string,
+    must: boolean,
+    plan: (record: BoardRecord | null, owned: boolean, unreadable: boolean) => EndPlan,
+  ): "written" | "unwritten" | "kept" {
+    const ts = this.deps.now().toISOString();
+    let event: JournalEvent | null = null;
+    let problem: string | null = null;
+    let keep = must;
+    const outcome = this.write(
+      (read) => {
+        problem = null;
+        keep = must;
+        let unreadable = false;
+        const file = boardFile(read, entry.slug);
+        const owned = file !== null && activeClaimToken(file.text) === entry.token;
+        let record: BoardRecord | null = null;
+        try {
+          if (file) record = { ...file, item: parseItemFileText(file.path, file.text) };
+        } catch (error) {
+          unreadable = true;
+          if (owned) {
+            problem = (error as Error).message.split("\n")[0]!;
+            keep = true;
+          }
+        }
+        const { result, edit } = plan(record, owned, unreadable);
+        let state = record?.item.state ?? "";
+        let until: string | undefined;
+        let planned: PlannedWrite | null = null;
+        if (record && owned && edit) {
+          try {
+            const edited = applyItemEdit(record.path, record.text, edit, projectLifecycle(this.session.config, entry.project));
+            planned = { files: record.active ? this.boardFiles(record.path, edited, read) : { [record.path]: edited }, message: edit.message };
+            state = parseItemFileText(record.path, edited).state;
+            until = edit.fields.snoozedUntil ?? undefined;
+          } catch (error) {
+            if (error instanceof TreeReadError) throw error;
+            problem = (error as Error).message;
+          }
+        }
+        event = problem && keep ? null : this.outcomeOf(entry, result, CANONICAL_STATES.has(state) ? state : "", ts, until);
+        return planned;
+      },
+      () => (event ? [event] : []),
+      true,
+    );
+    if (must || outcome.status !== "nothing") this.report(outcome, `${what} ${entry.slug}`);
+    if (outcome.status === "error" || outcome.status === "rejected") return "kept";
+    if (problem) this.deps.out(`WARN ${what} ${entry.slug}: ${problem}${keep ? "; tried again next tick" : ""}`);
+    if (problem && keep) return "kept";
+    this.dropEntry(entry);
+    return outcome.status === "pushed" ? "written" : "unwritten";
+  }
+
   /** Restores each field the claim wrote, where it still holds that value. A hunt claimed no
-   * item, so its entry is only dropped. */
-  release(entry: DispatchEntry, reason: string): void {
+   * item, so its entry is only dropped. True when the entry ended. */
+  release(entry: DispatchEntry, reason: string): boolean {
     if (entry.kind === "hunt") {
       this.deps.out(`END ${entry.slug} (${reason}); a hunt claims no item`);
-      this.dropEntry(entry);
-      return;
+      this.endHunt(entry, "released");
+      return true;
     }
-    const path = itemPath(entry.slug);
-    const outcome = boardWrite(
-      this.deps.root,
-      (read) => {
-        const text = read(path);
-        if (text === null || activeClaimToken(text) !== entry.token) return null;
-        const current = readClaimFields(parseItemFileText(path, text));
-        const fields: ClaimFieldValues = {};
-        for (const [field, wrote] of Object.entries(entry.wrote) as [keyof ClaimFieldValues, string | null][]) {
-          if (current[field] === wrote) fields[field] = entry.replaced[field] ?? null;
-        }
-        const edited = applyItemEdit(path, text, { fields, log: releaseLog(this.today(), reason, entry.token) }, projectLifecycle(this.session.config, entry.project));
-        return { files: this.boardFiles(path, edited, read), message: `Release ${entry.slug} from central dispatch` };
-      },
-      this.writeOptions(),
-    );
-    this.report(outcome, `release ${entry.slug}`);
-    if (outcome.status === "error" || outcome.status === "rejected") return;
-    this.dropEntry(entry);
+    const ended = this.end(entry, "release", true, (record, owned) => {
+      if (!record?.active || !owned) return { result: "released" };
+      const current = readClaimFields(record.item);
+      const fields: ClaimFieldValues = {};
+      for (const [field, wrote] of Object.entries(entry.wrote) as [keyof ClaimFieldValues, string | null][]) {
+        if (current[field] === wrote) fields[field] = entry.replaced[field] ?? null;
+      }
+      return { result: "released", edit: { fields, log: releaseLog(this.today(), reason, entry.token), message: `Release ${entry.slug} from central dispatch` } };
+    });
+    return ended !== "kept";
   }
 
   park(entry: DispatchEntry, reason: string): void {
@@ -745,44 +959,124 @@ class Tick {
       this.release(entry, reason);
       return;
     }
-    const path = itemPath(entry.slug);
-    const previous = entry.replaced.state ?? entry.claimState;
-    const outcome = boardWrite(
-      this.deps.root,
-      (read) => {
-        const text = read(path);
-        if (text === null || activeClaimToken(text) !== entry.token) return null;
-        const item = parseItemFileText(path, text);
-        const claimed = entry.claimed;
-        const unchanged =
-          item.state === entry.claimState &&
-          item.nextActor === claimed.nextActor &&
-          (item.awaiting ?? null) === (claimed.awaiting ?? null) &&
-          item.nextStep === claimed.nextStep;
-        if (!unchanged) return null;
-        const edited = applyItemEdit(
-          path,
-          text,
-          {
-            fields: {
-              state: "blocked",
-              nextActor: "owner",
-              awaiting: "unblock",
-              nextStep: parkNextStep(this.session.config.owner, parked(entry), reason, previous),
-              updated: this.today(),
-            },
-            log: parkLog(this.today(), reason, parked(entry), entry.token),
-          },
-          projectLifecycle(this.session.config, entry.project),
-        );
-        return { files: this.boardFiles(path, edited, read), message: `Park ${entry.slug} for the owner after central dispatch` };
-      },
-      this.writeOptions(),
-    );
-    this.report(outcome, `park ${entry.slug}`);
-    if (outcome.status === "error" || outcome.status === "rejected") return;
+    const previous = stateBefore(entry);
+    let parking = false;
+    const ended = this.end(entry, "park", true, (record, owned, unreadable) => {
+      parking = false;
+      const claimed = entry.claimed;
+      const item = record?.item;
+      const unchanged =
+        record?.active &&
+        owned &&
+        item!.state === entry.claimState &&
+        item!.nextActor === claimed.nextActor &&
+        (item!.awaiting ?? null) === (claimed.awaiting ?? null) &&
+        item!.nextStep === claimed.nextStep;
+      // The run ended itself after all: its own outcome stands.
+      if (record?.item.state !== entry.claimState) return this.finishPlan(entry, record, owned, unreadable);
+      // Not parked after all: the item changed since the claim.
+      if (!unchanged) return { result: "interrupted" };
+      const snooze = cleanupSnooze({ result: "parked", stateBefore: previous, claimed, current: item!, now: this.deps.now(), snoozeDays: this.dispatch.snoozeDays });
+      const fields: ClaimFieldValues = {
+        state: "blocked",
+        nextActor: "owner",
+        awaiting: "unblock",
+        nextStep: parkNextStep(this.session.config.owner, parked(entry), reason, previous),
+        updated: this.today(),
+        ...snooze,
+      };
+      parking = true;
+      return { result: "parked", edit: { fields, log: parkLog(this.today(), reason, parked(entry), entry.token), message: `Park ${entry.slug} for the owner after central dispatch` } };
+    });
+    if (ended === "written" && parking) this.coolDown(entry);
+  }
+
+  private endHunt(entry: DispatchEntry, result: RunResult): void {
+    this.pendingJournal.push(this.outcomeOf(entry, result, "", this.deps.now().toISOString()));
     this.dropEntry(entry);
-    if (outcome.status === "pushed") this.coolDown(entry);
+  }
+
+  /** The end of a run that dispatch did not end itself: a hold or a park snoozes the item, an
+   * advance clears its snooze. */
+  finish(entry: DispatchEntry, hint?: RunResult): void {
+    if (entry.kind === "hunt") {
+      this.endHunt(entry, hint ?? "completed");
+      return;
+    }
+    this.end(entry, "snooze", false, (record, owned, unreadable) => this.finishPlan(entry, record, owned, unreadable, hint));
+  }
+
+  private finishPlan(entry: DispatchEntry, record: BoardRecord | null, owned: boolean, unreadable: boolean, hint?: RunResult): EndPlan {
+    const result = hint ?? runResultOf(entry, record, unreadable);
+    if (!record || !owned) return { result };
+    const fields = cleanupSnooze({ result, stateBefore: stateBefore(entry), claimed: entry.claimed, current: record.item, now: this.deps.now(), snoozeDays: this.dispatch.snoozeDays });
+    if (!fields) return { result };
+    const until = fields.snoozedUntil;
+    const log = until ? snoozeLog(this.today(), until, result === "parked" ? "park" : "hold", entry.token) : snoozeClearedLog(this.today(), entry.token);
+    return { result, edit: { fields, log, message: `${until ? "Snooze" : "Clear the snooze of"} ${entry.slug} after central dispatch` } };
+  }
+
+  /** The revival step: every expired blocked item returns to a dispatchable state, whether or
+   * not anything is then claimed for it. Items with a live entry are left to their run. */
+  revive(): void {
+    if (!this.reload()) return;
+    let control: DispatchControl;
+    try {
+      control = readControl(this.deps.root);
+    } catch (error) {
+      this.deps.out(`WARN revive: ${CONTROL_FILE} unreadable: ${(error as Error).message}`);
+      return;
+    }
+    const ctx = { config: this.session.config, control, now: this.deps.now() };
+    for (const item of loadBoard(this.deps.root).items) {
+      if (this.stopReason) return;
+      if (item.state !== "blocked" || item.frontmatterErrors?.length) continue;
+      if (this.state.entries.some((entry) => entry.slug === item.slug)) continue;
+      const revival = blockedRevival(item, ctx);
+      if (revival.action !== "revive") continue;
+      const ts = this.deps.now().toISOString();
+      let to = revival.to;
+      const path = item.path;
+      const outcome = this.write(
+        (read) => {
+          const text = read(path);
+          if (text === null) return null;
+          let fresh: ItemFile;
+          try {
+            fresh = parseItemFileText(path, text);
+          } catch {
+            return null;
+          }
+          if (fresh.state !== "blocked" || fresh.frontmatterErrors?.length) return null;
+          // Configuration and controls as fetched for this attempt: a pause, exclusion or
+          // disable published since the scan began wins over the revival.
+          if (!checkoutCurrent(this.deps.root, read, ["loops.json", CONTROL_FILE])) return null;
+          if (!this.reload()) return null;
+          let current: DispatchControl;
+          try {
+            current = readControl(this.deps.root);
+          } catch {
+            return null;
+          }
+          const again = blockedRevival(fresh, { config: this.session.config, control: current, now: this.deps.now() });
+          if (again.action !== "revive") return null;
+          to = again.to;
+          const fields: ClaimFieldValues = { state: to, nextActor: "agent", awaiting: null, nextStep: revivalNextStep(to), snoozedUntil: null, snoozedFrom: null, updated: this.today() };
+          let edited: string;
+          try {
+            edited = applyItemEdit(path, text, { fields, log: revivalLog(this.today(), to) }, projectLifecycle(this.session.config, fresh.project));
+          } catch (error) {
+            this.deps.out(`REVIVE ${item.slug} failed: ${(error as Error).message}`);
+            return null;
+          }
+          return { files: this.boardFiles(path, edited, read), message: reviveSubject(item.slug) };
+        },
+        () => [revivedEvent({ ts, slug: item.slug, to })],
+        false,
+      );
+      if (outcome.status === "pushed") this.deps.out(`REVIVE ${item.slug} to=${to}`);
+      if (outcome.status !== "nothing") this.report(outcome, `revive ${item.slug}`);
+    }
   }
 
   pauseFor(note: string): void {
@@ -870,7 +1164,9 @@ class Tick {
     const hunt = entry.kind === "hunt";
     for (let step = 0; step < 4; step++) {
       const decision = decide(this.session, entry, false, this.huntsStarted.has(entry.token));
-      const refreshFirst = decision.action === "park" || decision.action === "resume" || decision.action === "mode-mismatch" || (hunt && decision.action === "send-work");
+      // After the fetch the thread is read again, right before the send: its permission mode
+      // is a safety limit only dispatch checks, while the worker checks the snooze itself.
+      const refreshFirst = decision.action === "park" || decision.action === "resume" || decision.action === "mode-mismatch" || decision.action === "send-work";
       if (refreshFirst && !refreshed) {
         refreshed = true;
         if (!this.refresh(entry)) return;
@@ -903,12 +1199,11 @@ class Tick {
           return;
         case "release": {
           const attempted = entry.startAttempted;
-          this.release(entry, decision.reason);
-          if (attempted) this.coolDown(entry);
+          if (this.release(entry, decision.reason) && attempted) this.coolDown(entry);
           return;
         }
         case "drop":
-          this.dropEntry(entry);
+          this.finish(entry, decision.result);
           return;
         case "resume":
           this.resume(entry);
@@ -961,7 +1256,7 @@ class Tick {
     this.state.entries.push(entry);
     this.save();
 
-    const outcome = boardWrite(this.deps.root, (read) => this.claimWrite(entry, read), this.writeOptions());
+    const outcome = this.write((read) => this.claimWrite(entry, read), () => [this.claimedEventOf(entry)], false);
     this.report(outcome, `claim ${entry.slug}`);
     if (outcome.status !== "pushed") {
       this.dropEntry(entry);
@@ -1015,6 +1310,7 @@ class Tick {
     this.huntsStarted.add(token);
     this.state.entries.push(entry);
     this.save();
+    this.pendingJournal.push(this.claimedEventOf(entry));
     this.deps.out(`HUNT ${row.project} worker=${worker.host} lane=${entry.lane} slot=${entry.slot} token=${token}`);
     this.startThread(entry);
     return this.stopReason === null;
@@ -1027,7 +1323,8 @@ class Tick {
     if (readControl(this.deps.root).paused) return "central dispatch was paused";
     const item = observeItem(this.deps.root, entry.slug);
     if (item.location !== "items" || activeClaimToken(item.text) !== entry.token) return "the claim is no longer the item's active claim";
-    return null;
+    const snoozed = snoozeProblem(item.item, this.deps.now());
+    return snoozed ? `the item may not be dispatched (${snoozed})` : null;
   }
 
   /** The claim write, decided on every attempt from configuration and a plan read after
@@ -1043,7 +1340,8 @@ class Tick {
 
     const path = itemPath(entry.slug);
     const text = read(path);
-    if (text === null) return null;
+    // The plan judged the checkout's files, so it decides only for those.
+    if (text === null || !checkoutCurrent(this.deps.root, read, [path, "loops.json", CONTROL_FILE])) return null;
     const item = parseItemFileText(path, text);
     const host = entry.worker!;
     const wrote: ClaimFieldValues = { assignee: entry.lane, executionHost: host, updated: this.today() };
@@ -1227,6 +1525,7 @@ export function runTick(deps: RunDeps, opts: { host?: string; init?: boolean }):
       tick.observe(entry);
       if (tick.stopped && tick.code !== 0) break;
     }
+    if (!tick.stopped) tick.revive();
     if (!tick.stopped) for (const probed of tick.workers.all()) deps.out(lines(probed, state));
     let started = 0;
     while (!tick.stopped) {
@@ -1234,6 +1533,7 @@ export function runTick(deps: RunDeps, opts: { host?: string; init?: boolean }):
       if (!tick.startNext()) break;
       if (state.entries.length > before) started++;
     }
+    tick.flushJournal();
     if (tick.code === 0) {
       const control = readControl(deps.root);
       if (control.paused) deps.out(`PAUSED=yes${control.note ? ` (${control.note})` : ""}`);

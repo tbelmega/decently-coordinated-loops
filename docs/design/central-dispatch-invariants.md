@@ -108,6 +108,39 @@ pause excludes every other writer of the checkout.
     the pause a mode mismatch causes) the board and configuration are fetched again.
 23. A refused dispatch section stops only the dispatch program; a tick first fetches its
     dedicated clone, so a configuration already fixed upstream is used.
+24. One check (`snoozeProblem`) says whether an item's frontmatter allows dispatch now: no
+    frontmatter error, no `snoozed-from` outside `blocked`, no future `snoozed-until`. It is
+    made when planning, before a start, and on the fetched item before a T3 thread gets its
+    work. A claim is written only where the checkout it was planned from has the item, the
+    configuration and the controls as fetched. The thread's permission mode is read after
+    that last fetch, right before the send. The worker makes the same check on
+    its own pull before it works (loops-pickup). A blocked item is never claimed directly.
+25. Revival touches only a `blocked` item that records `snoozed-from`, once its
+    `snoozed-until` has passed or was deleted, and never one with a live entry, in an excluded
+    or paused project or while dispatch is paused; every write attempt decides from the item,
+    configuration and controls fetched for it. A block without `snoozed-from` waits for the
+    owner. Revival runs no Git command in a project checkout. Its commits do not start the
+    quiet period.
+26. The journal is best effort and at most once per event id; a journal failure never
+    stops a board write or the tick: a combined write that fails or keeps being rejected is
+    made again without the journal. A journal that cannot be read whole is never replaced.
+
+27. Release, park and finish end an entry through one function (`Tick.end`). The outcome it
+    journals takes the item's state from the fetched tree, canonical states only; a
+    checkout symlink is never followed. The item is edited only while the claim is its active
+    one, and snooze fields only where the owner changed neither since the claim.
+    A block the run itself publishes while dispatch parks it counts as the run's own park.
+28. An item the owner left uneditable (malformed frontmatter) never stops the tick and is
+    never overwritten: a release or park keeps the entry, its slot and its claim, warns, and
+    tries again next tick. Finish, which only adds a snooze, warns and drops the entry, but
+    keeps it too while the item does not parse at all.
+29. A field edit finds its key as YAML parses it, whatever the quoting, or fails; it never
+    leaves a snooze field it was told to change.
+30. Every deadline dispatch writes is one the item parser accepts (`snoozeDays` 1 to 3650).
+31. A journal line counts, and takes its id, only when every field holds a value dispatch
+    writes there and the id matches those fields. No line can make reading or appending
+    fail, and a journal that is not UTF-8 is never rewritten.
+32. A commit that only deletes `snoozed-until` starts no quiet period.
 
 ## Covered obligations
 
@@ -157,3 +190,26 @@ Covered obligations: E1-R1-F3, E1-R1-F13, E1-R2-F2, E1-R3-F1, E1-R4-F1 (invarian
 required `guard-roots` file and `realpath`); E1-R1-F12, E1-R2-F4, E1-R3-F2 (the readiness function in
 `planDispatch`); E1-R1-F1, E1-R1-F15, E1-R2-F1 (invariant 19); E1-R1-F6, E1-R2-F3
 (invariant 21 and `gitWorkTree`).
+
+## Snooze and activity journal: step-back after three review rounds
+
+**What recurred.** Three families, each patched guard by guard. The landed check (is an old
+block's work already integrated?) ran Git on paths the board names, so every fix moved the
+trust boundary one step. The snooze check was written separately at each point an item can
+reach a worker, so each round found a point that checked less. Release, park and finish each
+had their own read of the item and their own answer to one that could not be edited.
+
+**Decision.** Remove the first: blocks without `snoozed-from` are not revived (an owner
+decision), so there is no landed check, no Git in project checkouts and no trust boundary to
+draw. Rewrite the other two from invariants 24 and 27 to 31: one check, one end function.
+
+**Not closed.** The owner can publish a snooze after the last fetch and before the worker has
+the message, a window that holds one status request to T3 Code: reading the mode first and
+fetching last would instead let work go out in a mode changed during the fetch, and only
+dispatch checks the mode. The worker's own check covers the snooze up to its pull; after it,
+the run counts as begun, and cleanup leaves the owner's snooze in place.
+
+Covered obligations: the landed check (E1-R3-F1, E1-R3-F9, E1-R3-F10, E1-R3-F11, E1-R3-F15,
+E1-R2-F9) by removal; E1-R3-F4, E1-R3-F5, E1-R3-F13, E1-R3-F19 (24); E1-R3-F3, E1-R3-F12
+(27); E1-R3-F6, E1-R3-F7, E1-R3-F14 (28); E1-R3-F18 (29); E1-R3-F2, E1-R3-F8, E1-R3-F16,
+E1-R2-F16 (30); E1-R3-F17 (31).

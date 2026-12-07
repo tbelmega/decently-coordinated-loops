@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { parse as parseYaml } from "yaml";
-import type { ItemFile, ItemTickets, Links } from "./types.ts";
+import { parseIsoDateTime, SNOOZE_RESTORE_STATES, type ItemFile, type ItemTickets, type Links } from "./types.ts";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -9,6 +9,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 /** Pure: parse one item file's raw text into an ItemFile. `path` is the repo-relative
  * path to record on the result (e.g. "items/foo.md"); `slug` is derived from it. */
+/** A frontmatter value for an error message; YAML aliases can make a mapping cyclic. */
+function shown(value: unknown): string {
+  return typeof value === "object" && value !== null ? "a list or mapping" : JSON.stringify(value);
+}
+
 export function parseItemFileText(path: string, text: string): ItemFile {
   const match = text.match(/^---\n([\s\S]*?)\n---/);
   if (!match) {
@@ -92,7 +97,22 @@ export function parseItemFileText(path: string, text: string): ItemFile {
     }
   }
 
-  return {
+  // A key that is present but empty is malformed, never taken for the field's absence: on a
+  // blocked item an absent deadline means "revive now".
+  let snoozedUntil: string | undefined;
+  if (Object.hasOwn(fm, "snoozed-until")) {
+    const raw = fm["snoozed-until"];
+    if (typeof raw === "string" && parseIsoDateTime(raw, true)) snoozedUntil = raw;
+    else frontmatterErrors.push(`snoozed-until must be an ISO date-time with a time and zone, such as 2026-12-11T09:00:00Z (found ${shown(raw)})`);
+  }
+  let snoozedFrom: string | undefined;
+  if (Object.hasOwn(fm, "snoozed-from")) {
+    const raw = fm["snoozed-from"];
+    if (typeof raw === "string" && (SNOOZE_RESTORE_STATES as readonly string[]).includes(raw)) snoozedFrom = raw;
+    else frontmatterErrors.push(`snoozed-from ${shown(raw)} is not one of ${SNOOZE_RESTORE_STATES.join(", ")}`);
+  }
+
+  const item: ItemFile = {
     slug,
     path,
     title: String(fm.title ?? ""),
@@ -114,6 +134,9 @@ export function parseItemFileText(path: string, text: string): ItemFile {
     updated: String(fm.updated ?? ""),
     links,
   };
+  if (snoozedUntil !== undefined) item.snoozedUntil = snoozedUntil;
+  if (snoozedFrom !== undefined) item.snoozedFrom = snoozedFrom;
+  return item;
 }
 
 function loadDir(dir: string, pathPrefix: string): ItemFile[] {

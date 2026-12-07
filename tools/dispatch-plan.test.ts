@@ -164,6 +164,39 @@ describe("eligibility", () => {
     expect("skip" in result && result.skip).toContain(reason);
   });
 
+  test("skips an item that carries snoozed-from without being blocked", () => {
+    expect(eligibility(item("x", { "snoozed-from": "merged" }), context([]))).toEqual({ skip: "snoozed-from belongs only on a blocked item (state is merged)" });
+  });
+
+  test("revives an expired block of a project without a configured checkout", () => {
+    const cfg = config();
+    delete (cfg.projects as Record<string, unknown>)[HOUSEHOLD];
+    const expired = item("x", { state: "blocked", "next-actor": "owner", awaiting: "unblock", "snoozed-from": "merged" });
+    expect(eligibility(expired, context([], { config: cfg }))).toEqual({ skip: "blocked; revived to merged at the next tick" });
+  });
+
+  test("skips an item whose snooze has not ended, whatever its state", () => {
+    const held = item("held", { "snoozed-until": "2026-11-29T12:00:00.000Z" });
+    expect(eligibility(held, context([]))).toEqual({ skip: "snoozed until 2026-11-29T12:00:00.000Z" });
+    const parked = item("parked", { state: "blocked", "next-actor": "owner", awaiting: "unblock", "snoozed-until": "2026-11-29T12:00:00.000Z", "snoozed-from": "merged" });
+    expect(eligibility(parked, context([]))).toEqual({ skip: "snoozed until 2026-11-29T12:00:00.000Z" });
+  });
+
+  test("takes a held item again once its snooze has ended", () => {
+    expect(eligibility(item("held", { "snoozed-until": "2026-11-22T11:00:00.000Z" }), context([]))).toEqual({ kind: "verify" });
+  });
+
+  test("a blocked item is never claimed directly; the plan names its revival", () => {
+    const ctx = context([]);
+    const expired = item("expired", { state: "blocked", "next-actor": "owner", awaiting: "unblock", "snoozed-until": "2026-11-21T00:00:00.000Z", "snoozed-from": "merged" });
+    expect(eligibility(expired, ctx)).toEqual({ skip: "blocked; revived to merged at the next tick" });
+    const deadlines: Record<string, string>[] = [{}, { "snoozed-until": "2026-11-21T00:00:00.000Z" }];
+    for (const fields of deadlines) {
+      const legacy = item("legacy", { state: "blocked", "next-actor": "owner", awaiting: "unblock", updated: "2026-01-01", ...fields });
+      expect(eligibility(legacy, ctx)).toEqual({ skip: "blocked (no snoozed-from: waits for the owner)" });
+    }
+  });
+
   test("skips frontmatter errors, unsatisfied dependencies, paused projects and items already dispatched", () => {
     const broken = item("broken");
     broken.frontmatterErrors = ["execution must be a mapping"];
@@ -499,6 +532,7 @@ describe("decideHuntObservation", () => {
     expect(decideHuntObservation({ entry: startedEntry, thread: thread("idle"), mode: "auto", startedThisTick: true, unauthorized: "hunt disabled (enabled: false)" })).toEqual({
       action: "drop",
       reason: "hunt disabled (enabled: false); the work was not sent",
+      result: "released",
     });
     // A running hunt is observed as before.
     expect(decideHuntObservation({ entry: huntEntry(), thread: thread("running"), mode: "auto", unauthorized: "central dispatch paused" }).action).toBe("keep");
@@ -517,7 +551,8 @@ describe("decideHuntObservation", () => {
   test("work is sent at most once: an entry that may have had it is kept while working, else dropped", () => {
     const sending = huntEntry({ phase: "sending" });
     expect(decideHuntObservation({ entry: sending, thread: thread("running"), mode: "auto" })).toEqual({ action: "keep", note: "running" });
-    expect(decideHuntObservation({ entry: sending, thread: thread("idle"), mode: "auto" })).toEqual({ action: "drop", reason: "the hunt thread ended" });
+    // Delivery of a `sending` hunt's work was never confirmed, so it did not complete.
+    expect(decideHuntObservation({ entry: sending, thread: thread("idle"), mode: "auto" })).toEqual({ action: "drop", reason: "the hunt thread ended", result: "interrupted" });
     expect(decideHuntObservation({ entry: sending, thread: { kind: "unknown-thread" }, mode: "auto" }).action).toBe("drop");
   });
 
@@ -533,8 +568,8 @@ describe("decideHuntObservation", () => {
     const running = huntEntry();
     expect(decideHuntObservation({ entry: running, thread: thread("running"), mode: "auto" })).toEqual({ action: "keep", note: "running" });
     expect(decideHuntObservation({ entry: running, thread: thread("completed", { pendingRequestCount: 1 }), mode: "auto" })).toEqual({ action: "keep", note: "waiting for the owner" });
-    expect(decideHuntObservation({ entry: running, thread: thread("completed"), mode: "auto" })).toEqual({ action: "drop", reason: "the hunt thread ended" });
-    expect(decideHuntObservation({ entry: running, thread: { kind: "unknown-thread" }, mode: "auto" })).toEqual({ action: "drop", reason: "T3 Code no longer knows the hunt thread" });
+    expect(decideHuntObservation({ entry: running, thread: thread("completed"), mode: "auto" })).toEqual({ action: "drop", reason: "the hunt thread ended", result: "completed" });
+    expect(decideHuntObservation({ entry: running, thread: { kind: "unknown-thread" }, mode: "auto" })).toEqual({ action: "drop", reason: "T3 Code no longer knows the hunt thread", result: "interrupted" });
     expect(decideHuntObservation({ entry: running, thread: { kind: "unreachable" }, mode: "auto" }).action).toBe("unreachable");
   });
 });
@@ -546,6 +581,7 @@ describe("decideObservation", () => {
     item: { location: "items", item: merged, text: (merged as ItemFile & { text: string }).text },
     thread: { kind: "thread", thread: { threadId: "mcp:thread-1", title: "t", status: "running", runtimeMode: "auto", pendingRequestCount: 0 } },
     mode: "auto",
+    now: NOW,
     ...overrides,
   });
   const stopped = { kind: "thread" as const, thread: { threadId: "mcp:thread-1", title: "t", status: "completed", runtimeMode: "auto", pendingRequestCount: 0 } };
@@ -555,6 +591,25 @@ describe("decideObservation", () => {
     expect(decideObservation(base({ entry: starting, thread: { kind: "found-by-token", thread: stopped.thread } }))).toEqual({ action: "adopt", threadId: "mcp:thread-1" });
     expect(decideObservation(base({ entry: starting, thread: { kind: "none" } })).action).toBe("release");
     expect(decideObservation(base({ entry: starting, thread: { kind: "unreachable" } })).action).toBe("unreachable");
+  });
+
+  test("started: an item snoozed after the claim gets no work; the claim is released", () => {
+    const started = entry("a", { phase: "started" });
+    const snoozedText = (merged as ItemFile & { text: string }).text.replace("updated:", 'snoozed-until: "2026-11-30T00:00:00.000Z"\nupdated:');
+    const snoozed = parseItemFileText("items/a.md", snoozedText);
+    expect(decideObservation(base({ entry: started, item: { location: "items", item: snoozed, text: snoozedText }, now: NOW }))).toEqual({
+      action: "release",
+      reason: "the item may not be dispatched (snoozed until 2026-11-30T00:00:00.000Z); the thread did not get its work",
+    });
+  });
+
+  test.each([
+    ["a malformed snooze", "snoozed-until: soon", "snoozed-until must be"],
+    ["snoozed-from on an item that is not blocked", "snoozed-from: merged", "snoozed-from belongs only on a blocked item"],
+  ])("started: an item with %s gets no work while its claim is active", (_name, line, reason) => {
+    const text = (merged as ItemFile & { text: string }).text.replace("updated:", `${line}\nupdated:`);
+    const decision = decideObservation(base({ entry: entry("a", { phase: "started" }), item: { location: "items", item: parseItemFileText("items/a.md", text), text }, now: NOW }));
+    expect(decision).toMatchObject({ action: "release", reason: expect.stringContaining(reason) });
   });
 
   test("started: send the work after the mode check", () => {
@@ -622,11 +677,11 @@ describe("legacy entries", () => {
   const stopped = { kind: "thread" as const, thread: { threadId: "mcp:thread-1", title: "t", status: "completed", runtimeMode: "auto", pendingRequestCount: 0 } };
 
   test("are observed but parked wherever they would get work or a continue", () => {
-    expect(decideObservation({ entry: legacy(), item: view, thread: stopped, mode: "auto" })).toEqual({ action: "park", reason: LEGACY_PARK_REASON });
-    expect(decideObservation({ entry: legacy({ phase: "started" }), item: view, thread: stopped, mode: "auto" })).toEqual({ action: "park", reason: LEGACY_PARK_REASON });
+    expect(decideObservation({ entry: legacy(), item: view, thread: stopped, mode: "auto", now: NOW })).toEqual({ action: "park", reason: LEGACY_PARK_REASON });
+    expect(decideObservation({ entry: legacy({ phase: "started" }), item: view, thread: stopped, mode: "auto", now: NOW })).toEqual({ action: "park", reason: LEGACY_PARK_REASON });
     const running = { kind: "thread" as const, thread: { ...stopped.thread, status: "running" } };
-    expect(decideObservation({ entry: legacy(), item: view, thread: running, mode: "auto" }).action).toBe("keep");
-    expect(decideObservation({ entry: legacy(), item: { location: "elsewhere" }, thread: stopped, mode: "auto" }).action).toBe("drop");
+    expect(decideObservation({ entry: legacy(), item: view, thread: running, mode: "auto", now: NOW }).action).toBe("keep");
+    expect(decideObservation({ entry: legacy(), item: { location: "elsewhere" }, thread: stopped, mode: "auto", now: NOW }).action).toBe("drop");
   });
 });
 
@@ -695,5 +750,18 @@ describe("decideJobObservation", () => {
 
   test("a job whose status file is gone is parked unless the item says otherwise", () => {
     expect(decide({ job: { kind: "none" } })).toMatchObject({ action: "park", reason: "the job's status file on its worker is gone" });
+  });
+});
+
+describe("hunt outcomes", () => {
+  const hunt = (phase: DispatchEntry["phase"]) => entry(huntSlug(HOUSEHOLD), { kind: "hunt", phase, claimState: "", replaced: {}, wrote: {}, claimed: {} });
+  const thread = (status: string) => ({ kind: "thread" as const, thread: { threadId: "mcp:thread-1", title: "t", status, runtimeMode: "auto", pendingRequestCount: 0 } });
+
+  test("only a delivered hunt that stopped normally is completed", () => {
+    expect(decideHuntObservation({ entry: hunt("running"), thread: thread("completed"), mode: "auto" })).toMatchObject({ result: "completed" });
+    expect(decideHuntObservation({ entry: hunt("running"), thread: thread("idle"), mode: "auto" })).toMatchObject({ result: "completed" });
+    expect(decideHuntObservation({ entry: hunt("running"), thread: thread("failed"), mode: "auto" })).toMatchObject({ result: "interrupted" });
+    expect(decideHuntObservation({ entry: hunt("running"), thread: thread("interrupted"), mode: "auto" })).toMatchObject({ result: "interrupted" });
+    expect(decideHuntObservation({ entry: hunt("sending"), thread: thread("idle"), mode: "auto" })).toMatchObject({ result: "interrupted" });
   });
 });

@@ -153,6 +153,12 @@ export function validateItem(
     messages.push(`spec "${item.spec}" is not canonical (expected waived, or omit the field)`);
   }
 
+  // The state to restore belongs only to a parked item; on any other it would be restored
+  // over whatever the item has become since.
+  if (item.snoozedFrom !== undefined && item.state !== "blocked") {
+    messages.push(`snoozed-from belongs only on a blocked item (state is ${item.state})`);
+  }
+
   // `spec-filed` claims an approved spec exists - without links.spec the claim is
   // unauditable and the pickup spec gate can't resolve it (loops-board → Specs vs.
   // items). Presence-only: the validator can't verify approval or reachability.

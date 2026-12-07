@@ -32,6 +32,7 @@ describe("validateDispatchConfig", () => {
       host: HOST,
       quietHours: DISPATCH_DEFAULTS.quietHours,
       retryCooldownMinutes: DISPATCH_DEFAULTS.retryCooldownMinutes,
+      snoozeDays: DISPATCH_DEFAULTS.snoozeDays,
       ownerBackpressure: undefined,
       excludeProjects: [],
       t3: { bin: "t3", mode: "auto" },
@@ -40,7 +41,7 @@ describe("validateDispatchConfig", () => {
       workers: [{ host: "worker-a", ssh: "agent@worker-a", slots: 1, kinds: ["build", "verify", "merge"] }],
       executors: EXECUTORS,
     });
-    expect(DISPATCH_DEFAULTS).toEqual({ quietHours: 6, retryCooldownMinutes: 60 });
+    expect(DISPATCH_DEFAULTS).toEqual({ quietHours: 6, retryCooldownMinutes: 60, snoozeDays: 7 });
   });
 
   test("keeps every explicit value", () => {
@@ -49,6 +50,7 @@ describe("validateDispatchConfig", () => {
         enabled: true,
         quietHours: 0,
         retryCooldownMinutes: 5,
+        snoozeDays: 3,
         ownerBackpressure: 10,
         excludeProjects: [TEST_IDENTITIES.projects.integration],
         t3: { bin: "/opt/t3", mode: "auto" },
@@ -61,6 +63,8 @@ describe("validateDispatchConfig", () => {
     );
     expect(config.enabled).toBe(true);
     expect(config.quietHours).toBe(0);
+    expect(config.snoozeDays).toBe(3);
+    expect(validateDispatchConfig(minimal({ snoozeDays: 3650 })).snoozeDays).toBe(3650);
     expect(config.ownerBackpressure).toBe(10);
     expect(config.excludeProjects).toEqual([TEST_IDENTITIES.projects.integration]);
     expect(config.t3).toEqual({ bin: "/opt/t3", mode: "auto" });
@@ -97,6 +101,9 @@ describe("validateDispatchConfig", () => {
     ["excludeProjects not strings", minimal({ excludeProjects: [1] }), "dispatch.excludeProjects"],
     ["no workers", minimal({ workers: [] }), "dispatch.workers must be a non-empty list"],
     ["a worker without ssh that is not the control host", minimal({ workers: [{ host: "worker-a", slots: 1 }] }), "dispatch.workers[0].ssh is required"],
+    ["zero snooze days", minimal({ snoozeDays: 0 }), "dispatch.snoozeDays must be an integer"],
+    ["fractional snooze days", minimal({ snoozeDays: 1.5 }), "dispatch.snoozeDays must be an integer"],
+    ["too many snooze days", minimal({ snoozeDays: 3651 }), "dispatch.snoozeDays must be an integer from 1 to 3650"],
     ["zero slots", minimal({ workers: [{ host: "worker-a", ssh: "a@b", slots: 0 }] }), "dispatch.workers[0].slots must be an integer >= 1"],
     ["missing slots", minimal({ workers: [{ host: "worker-a", ssh: "a@b" }] }), "dispatch.workers[0].slots"],
     ["a duplicate worker", minimal({ workers: [{ host: "worker-a", ssh: "a@b", slots: 1 }, { host: "worker-a", ssh: "a@c", slots: 1 }] }), "duplicate worker"],

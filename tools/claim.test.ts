@@ -175,6 +175,31 @@ describe("dispatch tokens on the log", () => {
       updated: "2026-11-01",
       executionHost: TEST_IDENTITIES.host,
       executionWorktree: `/work/household-app/.worktrees/${TEST_IDENTITIES.host}-claude-1`,
+      snoozedUntil: null,
+      snoozedFrom: null,
     });
+  });
+
+  test("sets and removes the snooze fields like any other claim field", () => {
+    const parked = applyItemEdit(PATH, ITEM, { fields: { state: "blocked", nextActor: "owner", awaiting: "unblock", snoozedUntil: "2026-11-29T12:00:00.000Z", snoozedFrom: "merged" }, log: "2026-11-22: Parked." });
+    const item = parseItemFileText(PATH, parked);
+    expect(item.snoozedUntil).toBe("2026-11-29T12:00:00.000Z");
+    expect(item.snoozedFrom).toBe("merged");
+    expect(parked).toContain('updated: 2026-11-01\nsnoozed-until: "2026-11-29T12:00:00.000Z"\nsnoozed-from: merged\n');
+    const revived = applyItemEdit(PATH, parked, { fields: { state: "merged", nextActor: "agent", awaiting: null, snoozedUntil: null, snoozedFrom: null }, log: "2026-11-29: Revived." });
+    expect(revived).not.toContain("snoozed-");
+  });
+
+  test("refuses a snoozed-from left on an item that is no longer blocked", () => {
+    const parked = applyItemEdit(PATH, ITEM, { fields: { state: "blocked", nextActor: "owner", awaiting: "unblock", snoozedFrom: "merged" }, log: "2026-11-22: Parked." });
+    expect(() => applyItemEdit(PATH, parked, { fields: { state: "merged" }, log: "2026-11-23: Unblocked." })).toThrow("snoozed-from belongs only on a blocked item");
+  });
+
+  test.each(['"', "'"])("edits fields whose keys are quoted with %s", (q) => {
+    const parked = ITEM.replace(/^state: .*$/m, `state: blocked`).replace(/^updated: (.*)$/m, `updated: $1\n${q}snoozed-until${q}: "2026-11-29T12:00:00.000Z"\n${q}snoozed-from${q} : merged`);
+    const moved = applyItemEdit(PATH, parked, { fields: { snoozedUntil: "2026-12-29T12:00:00.000Z" }, log: "2026-11-22: Snoozed." });
+    expect(parseItemFileText(PATH, moved).snoozedUntil).toBe("2026-12-29T12:00:00.000Z");
+    const revived = applyItemEdit(PATH, moved, { fields: { state: "merged", snoozedUntil: null, snoozedFrom: null }, log: "2026-11-29: Revived." });
+    expect(revived).not.toContain("snoozed-");
   });
 });

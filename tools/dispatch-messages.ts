@@ -105,3 +105,11 @@ export function resumeMessage(slug: string, token: string): string {
     'Continue this item from its log, following the "Dispatched item" section of the loops-pickup skill. If you cannot continue, park the item for the owner as that section says.',
   ].join("\n");
 }
+
+export function snoozeLog(date: string, until: string, after: "hold" | "park", token: string): string {
+  return `${date}: Snoozed by central dispatch until ${until} after a ${after}; dispatch takes the item up again then (dispatch ${token} ended).`;
+}
+
+export function snoozeClearedLog(date: string, token: string): string {
+  return `${date}: Snooze cleared by central dispatch: the item advanced (dispatch ${token} ended).`;
+}

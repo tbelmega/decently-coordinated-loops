@@ -158,3 +158,14 @@ outbox, and answer with what needs them, highest leverage first:
 
 When they settle these, conduct it per interview-me and route every answer immediately: it
 ends with the board updated and the outbox shorter, not with notes to file later.
+
+## What central dispatch did
+
+When the owner asks what dispatch did in the last `<window>` ("the last 24h", "the last 10
+days", "since Monday"): dispatch pushes its journal from its own clone, so first bring
+your checkout of the data repo up to date (`git pull --ff-only`; if it cannot be, say how
+old its newest journal line is). Then run `bun <DCL>/tools/cli-dispatch-report.ts --since
+<24h|10d|YYYY-MM-DD>` there (a date means 00:00 UTC; `--until` bounds the end) and
+summarize it for them, leading with what needs them: parks, items dispatched again and
+again (marked `repeated`), interrupted runs, then advances and revivals. The report starts
+from the journal's first line; nothing before central dispatch began journaling is in it.

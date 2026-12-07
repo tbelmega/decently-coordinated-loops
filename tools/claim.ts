@@ -2,13 +2,24 @@
 // dispatch: a fixed set of frontmatter fields plus one appended log line. Every other byte of
 // the file is kept as written, so a diff shows exactly what the write changed. Pure.
 import type { ProjectLifecycle } from "./config.ts";
-import { parse as parseYaml } from "yaml";
+import { isMap, isScalar, parse as parseYaml, parseDocument } from "yaml";
 import { parseItemFileText } from "./parse.ts";
 import type { ItemFile } from "./types.ts";
 import { validateItem } from "./validate.ts";
 
 /** The fields a dispatch write may change, besides `updated`. */
-export const CLAIM_FIELDS = ["assignee", "state", "nextActor", "awaiting", "nextStep", "updated", "executionHost", "executionWorktree"] as const;
+export const CLAIM_FIELDS = [
+  "assignee",
+  "state",
+  "nextActor",
+  "awaiting",
+  "nextStep",
+  "updated",
+  "executionHost",
+  "executionWorktree",
+  "snoozedUntil",
+  "snoozedFrom",
+] as const;
 export type ClaimField = (typeof CLAIM_FIELDS)[number];
 
 /** Stored values of the claim fields; null means the field is absent. */
@@ -28,6 +39,8 @@ const TOP_LEVEL_KEY: Record<Exclude<ClaimField, "executionHost" | "executionWork
   awaiting: "awaiting",
   nextStep: "next-step",
   updated: "updated",
+  snoozedUntil: "snoozed-until",
+  snoozedFrom: "snoozed-from",
 };
 
 /** Where a newly added key goes: after the first of these keys that exists. */
@@ -38,6 +51,8 @@ const INSERT_AFTER: Record<string, string[]> = {
   awaiting: ["next-actor", "autonomy", "state"],
   "next-step": ["depends-on", "fit", "awaiting", "next-actor"],
   updated: ["next-step"],
+  "snoozed-until": ["updated", "next-step"],
+  "snoozed-from": ["snoozed-until", "updated", "next-step"],
 };
 
 const PLAIN_SCALAR = /^[A-Za-z/][A-Za-z0-9._/-]*$/;
@@ -52,10 +67,18 @@ function scalar(value: string): string {
   return JSON.stringify(value);
 }
 
-/** Index range [start, end) of the top-level key's line plus its indented continuation lines. */
+/** Index range [start, end) of the top-level key's line plus its indented continuation lines.
+ * The key is found as YAML reads it, so one written in quotes is found too. */
 function keyRange(lines: string[], key: string): [number, number] | null {
-  const start = lines.findIndex((line) => line.startsWith(`${key}:`));
-  if (start === -1) return null;
+  const text = lines.join("\n");
+  const { contents } = parseDocument(text);
+  if (!isMap(contents)) return null;
+  const node = contents.items.map((pair) => pair.key).find((k) => isScalar(k) && k.value === key);
+  if (!isScalar(node) || !node.range) return null;
+  const before = text.slice(0, node.range[0]);
+  // A key that does not start its line (flow style, an explicit "? key") has no lines of its own.
+  if (before !== "" && !before.endsWith("\n")) return null;
+  const start = before.split("\n").length - 1;
   let end = start + 1;
   while (end < lines.length && /^\s+\S/.test(lines[end]!)) end++;
   return [start, end];
@@ -159,6 +182,10 @@ export function applyItemEdit(path: string, text: string, edit: ItemEdit, lifecy
 
   const after = parseItemFileText(path, result);
   const known = new Set(validateItem(before, lifecycle));
+  for (const field of ["snoozedUntil", "snoozedFrom"] as const) {
+    const wanted = edit.fields[field];
+    if (wanted !== undefined && (after[field] ?? null) !== wanted) throw new Error(`${path}: ${TOP_LEVEL_KEY[field]} is written in a way this edit cannot change`);
+  }
   const added = validateItem(after, lifecycle).filter((message) => !known.has(message));
   if (added.length) throw new Error(`${path}: the edit would not validate: ${added.join("; ")}`);
   return result;
@@ -175,6 +202,8 @@ export function readClaimFields(item: ItemFile): Required<ClaimFieldValues> {
     updated: item.updated,
     executionHost: item.execution?.host ?? null,
     executionWorktree: item.execution?.worktree ?? null,
+    snoozedUntil: item.snoozedUntil ?? null,
+    snoozedFrom: item.snoozedFrom ?? null,
   };
 }
 

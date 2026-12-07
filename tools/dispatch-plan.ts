@@ -9,6 +9,7 @@ import type { LoopsConfig } from "./config.ts";
 import type { DispatchExecutor, DispatchWorker } from "./dispatch-config.ts";
 import { classifyStatus, type ThreadInfo } from "./dispatch-t3.ts";
 import { routeFor } from "./dispatch-remote.ts";
+import { revivalOf, snoozeProblem, type Revival, type RunResult } from "./dispatch-snooze.ts";
 import { huntSlug, type DispatchControl, type DispatchEntry, type DispatchKind, type DispatchState } from "./dispatch-state.ts";
 import type { JobObservation, WorkerProbe } from "./dispatch-workers.ts";
 import type { HuntConfig } from "./hunt/hunt-config.ts";
@@ -53,7 +54,7 @@ export interface PlanContext {
   state: DispatchState;
   control: DispatchControl;
   now: Date;
-  /** Time of the newest commit touching the item's file, or null. */
+  /** Time of the newest commit touching the item's file that starts a quiet period, or null. */
   lastCommitAt(path: string): Date | null;
   /** The configured workers in configuration order. */
   workers: WorkerView[];
@@ -94,14 +95,29 @@ export function mergeCheckout(item: ItemFile, config: LoopsConfig): string {
   return item.execution?.worktree ?? config.projects[item.project]!.repo!;
 }
 
+/** For a blocked item: the revival the revival step makes, or why it leaves the item
+ * blocked. An excluded or paused project, or a paused dispatch, keeps its items as they are. */
+export function blockedRevival(item: ItemFile, ctx: Pick<PlanContext, "config" | "control" | "now">): Revival {
+  const dispatch = ctx.config.dispatch!;
+  if (dispatch.excludeProjects.includes(item.project)) return { action: "wait", reason: "blocked (project excluded)" };
+  if (ctx.control.pausedProjects.includes(item.project)) return { action: "wait", reason: "blocked (project paused)" };
+  if (ctx.control.paused) return { action: "wait", reason: "blocked (central dispatch paused)" };
+  return revivalOf(item, ctx.now);
+}
+
 /** Item-level conditions: the kind, or why the item is never started as it is now. */
 export function eligibility(item: ItemFile, ctx: PlanContext): Eligibility {
   const dispatch = ctx.config.dispatch!;
   const laneNames = new Set([...dispatch.lanes.map((lane) => lane.name), "codex"]);
-  if (item.frontmatterErrors?.length) return { skip: `frontmatter error: ${item.frontmatterErrors[0]}` };
   if (ctx.state.entries.some((entry) => entry.slug === item.slug)) return { skip: "already dispatched" };
+  const snoozed = snoozeProblem(item, ctx.now);
+  if (snoozed) return { skip: snoozed };
   if (item.state === "in-progress") return { skip: "in-progress" };
-  if (item.state === "blocked") return { skip: "blocked" };
+  // A blocked item is never claimed directly: the revival step of a tick revives it first.
+  if (item.state === "blocked") {
+    const revival = blockedRevival(item, ctx);
+    return { skip: revival.action === "revive" ? `blocked; revived to ${revival.to} at the next tick` : revival.reason };
+  }
   if (item.nextActor !== "agent") return { skip: `next-actor ${item.nextActor || "missing"}` };
 
   let kind: DispatchKind;
@@ -442,6 +458,8 @@ export interface ObserveInput {
   thread: ThreadObservation;
   /** The configured permission mode. */
   mode: string;
+  /** Now, for the snooze check before a thread gets its work. */
+  now: Date;
 }
 
 export type ObserveDecision =
@@ -450,7 +468,8 @@ export type ObserveDecision =
   | { action: "send-work" }
   | { action: "mode-mismatch"; found: string }
   | { action: "release"; reason: string }
-  | { action: "drop"; reason: string }
+  /** `result` names how the run ended where the item's state alone does not tell it. */
+  | { action: "drop"; reason: string; result?: RunResult }
   | { action: "resume" }
   | { action: "park"; reason: string }
   | { action: "unreachable" };
@@ -483,7 +502,7 @@ function endedOnPurpose(entry: DispatchEntry, item: ItemObservation): boolean {
 }
 
 function parkOrDrop(entry: DispatchEntry, item: ItemObservation, reason: string): ObserveDecision {
-  if (!unchangedSinceClaim(entry, item)) return { action: "drop", reason: "the item changed since the claim; left as it is" };
+  if (!unchangedSinceClaim(entry, item)) return { action: "drop", reason: "the item changed since the claim; left as it is", result: "interrupted" };
   return { action: "park", reason };
 }
 
@@ -517,6 +536,8 @@ function decideThread(input: ObserveInput): ObserveDecision {
     if (thread.kind === "none" || thread.kind === "unknown-thread") return { action: "release", reason: "the thread was never started" };
     const ended = claimEnded(entry, item);
     if (ended) return { action: "release", reason: `${ended} before the thread got its work` };
+    const problem = item.location === "items" ? snoozeProblem(item.item, input.now) : null;
+    if (problem) return { action: "release", reason: `the item may not be dispatched (${problem}); the thread did not get its work` };
     if (thread.thread.runtimeMode !== mode) return { action: "mode-mismatch", found: thread.thread.runtimeMode };
     return { action: "send-work" };
   }
@@ -596,16 +617,18 @@ export function decideHuntObservation(input: HuntObserveInput): ObserveDecision 
     // thread was started.
     if (!startedThisTick) return { action: "release", reason: "the thread did not get its work in the tick that started it" };
     if (thread.kind !== "thread") return { action: "release", reason: "the thread was never started" };
-    if (unauthorized) return { action: "drop", reason: `${unauthorized}; the work was not sent` };
+    if (unauthorized) return { action: "drop", reason: `${unauthorized}; the work was not sent`, result: "released" };
     if (thread.thread.runtimeMode !== mode) return { action: "mode-mismatch", found: thread.thread.runtimeMode };
     return { action: "send-work" };
   }
-  if (thread.kind !== "thread") return { action: "drop", reason: "T3 Code no longer knows the hunt thread" };
+  if (thread.kind !== "thread") return { action: "drop", reason: "T3 Code no longer knows the hunt thread", result: "interrupted" };
   const status = classifyStatus(thread.thread.status);
   if (status === "running") return { action: "keep", note: "running" };
   if (status === "unknown") return { action: "keep", note: `unknown status ${thread.thread.status}` };
   if (thread.thread.pendingRequestCount > 0) return { action: "keep", note: "waiting for the owner" };
-  return { action: "drop", reason: "the hunt thread ended" };
+  // Only a thread that had its work confirmed and stopped normally completed its firing.
+  const normal = thread.thread.status === "completed" || thread.thread.status === "idle";
+  return { action: "drop", reason: "the hunt thread ended", result: entry.phase === "running" && normal ? "completed" : "interrupted" };
 }
 
 export interface JobObserveInput {

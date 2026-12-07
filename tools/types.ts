@@ -19,6 +19,24 @@ export const BOARD_STATE_LADDER = [
 /** The one authoritative list of `state` values (the loops-board skill). */
 export const CANONICAL_STATES = new Set<string>([...BOARD_STATE_LADDER, "blocked", "dropped"]);
 
+/** The states a blocked item's `snoozed-from` may name: those dispatch takes up again. */
+export const SNOOZE_RESTORE_STATES = ["idea", "spec-filed", "implemented", "merged"] as const;
+
+const ISO_DATE_TIME = /^(\d{4})-(\d{2})-(\d{2})(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2}))?$/;
+
+/** The time an ISO date (00:00 UTC) or date-time with a zone names, or null when the text is
+ * not one or names an impossible day. With `requireTime`, a date alone is refused. */
+export function parseIsoDateTime(text: string, requireTime = false): Date | null {
+  const match = ISO_DATE_TIME.exec(text);
+  if (requireTime && text.length === 10) return null;
+  if (!match) return null;
+  const [year, month, day] = [Number(match[1]), Number(match[2]), Number(match[3])];
+  const calendar = new Date(Date.UTC(year, month - 1, day));
+  if (calendar.getUTCFullYear() !== year || calendar.getUTCMonth() !== month - 1 || calendar.getUTCDate() !== day) return null;
+  const time = Date.parse(text.length === 10 ? `${text}T00:00:00Z` : text);
+  return Number.isNaN(time) ? null : new Date(time);
+}
+
 export interface Links {
   [key: string]: string | undefined;
   spec?: string;
@@ -78,4 +96,8 @@ export interface ItemFile {
   /** YYYY-MM-DD */
   updated: string;
   links: Links;
+  /** ISO date-time until which central dispatch leaves the item alone. */
+  snoozedUntil?: string;
+  /** On a blocked item: the state central dispatch restores when the snooze expires. */
+  snoozedFrom?: string;
 }

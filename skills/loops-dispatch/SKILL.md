@@ -224,6 +224,28 @@ follows loops-pickup → Dispatched item. Absent or `enabled: false`, it starts 
   paused, and its lane, worker route and project path unchanged; a later tick ends a hunt
   thread that has no work yet, and a hunt thread that stops working is dropped, never
   continued or parked.
+- **Snooze and revival.** When a dispatched item's run ends with the item in its claimed
+  state or back in the one before the claim (a hold, such as a `verify` waiting for a
+  deploy), cleanup writes `snoozed-until` = now + `dispatch.snoozeDays` (1 to 3650, default
+  7); when it ends `blocked`, or dispatch parks it, also `snoozed-from`: the item's state
+  before the claim. An advance clears both. A snooze field the owner changed during the run
+  is left as the owner set it; sending a continue writes no snooze. No item is dispatched
+  while its `snoozed-until` is in the future or its frontmatter is malformed; a claim that
+  dispatch has to end on a malformed item keeps its slot, with a `WARN` each tick, until
+  the owner corrects the field. A blocked item is never claimed directly: each tick, before it claims,
+  a revival step returns every blocked item that has `snoozed-from`, and whose
+  `snoozed-until` is past or absent, to that state, with `next-actor: agent`, no
+  `awaiting`, a fresh `next-step` and a log line. A block without `snoozed-from` (set by
+  hand, or older than this feature) always waits for the owner. Excluded or paused
+  projects, a paused dispatch, and `dropped` items are left alone. A revived item is
+  planned as usual in the same tick (supervised builds still wait for the owner). Keep an
+  item parked with a far `snoozed-until`, or drop it (deleting both snooze fields).
+- **Activity journal.** Every claim, revival and run outcome (advanced, hold, parked,
+  interrupted, released, or a hunt's completed) is appended to `dispatch-journal.jsonl` in
+  the data repo, in the commit of the board change it belongs to, or in a journal commit at
+  the end of the tick. Best effort: a journal that cannot be written is reported as
+  `WARN journal` and dispatch goes on. `tools/cli-dispatch-report.ts --since <24h|10d|date>`
+  reports any window from it (loops-queues → What central dispatch did).
 - **Entries from before workers** (no `worker` in the state file) run on the control host:
   they are observed until they end, and parked for the owner where they would otherwise
   get work or a continue.
@@ -232,8 +254,8 @@ Commands:
 
 - `plan --host <name>` - each worker's probe, what a tick would start where, and why every
   other item would not; changes nothing and never pulls.
-- `tick --host <name> [--init]` - observe dispatched threads and jobs, clean up, claim,
-  start. Runs in a clone of the data repo dedicated to the program; `--init` once, and
+- `tick --host <name> [--init]` - observe dispatched threads and jobs, clean up, revive
+  expired blocked items, claim, start. Runs in a clone of the data repo dedicated to the program; `--init` once, and
   again only after checking each worker for threads whose title ends with a claim tag
   such as `[d-1a2b3c4d]`, and for Codex job status files, when the state file was lost.
 - `status` - dispatched items and running hunts with worker, executor, phase, thread id or job log path,
