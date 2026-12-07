@@ -35,8 +35,9 @@
 #
 # Idempotent - re-run after every `git pull` of this repo, then run
 # `bun setup/seed.ts <data-repo> --join` to add newly generated data-repo commands.
-# If you move this clone, the join also refreshes paths baked into the data repo's
-# package.json; DCL_HOME may override them.
+# If you move this clone, the join keeps the old path in the data repo's package.json,
+# which other machines share: export DCL_HOME on this machine, or edit the path by hand if
+# it moved everywhere.
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

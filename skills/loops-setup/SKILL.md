@@ -78,5 +78,6 @@ OpenCode `AGENTS.md` that already exists does get the section.
 
 `git pull` in the DCL clone, re-run `./install.sh`, then run
 `bun setup/seed.ts <data-repo> --join`. The join adds newly generated commands while
-preserving existing scripts and data. If the DCL clone moved, this also refreshes
-the path baked into the data repo's `package.json`; `DCL_HOME` may override it.
+preserving existing scripts and data. If the DCL clone moved, the join leaves the old
+path in the data repo's `package.json`, which other machines share: have the user export
+`DCL_HOME` on that machine, or edit the path by hand if it moved everywhere.
