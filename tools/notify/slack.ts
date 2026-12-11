@@ -86,15 +86,18 @@ export class SlackClient {
     private readonly fetcher: SlackFetch = fetch,
   ) {}
 
-  /** Posts to the channel, or into `thread`, and returns the message's timestamp. */
-  async post(text: string, thread?: string): Promise<string> {
+  /** Posts to the channel, or into `thread` (with `broadcast`, also shown in the channel), and
+   * returns the message's timestamp. */
+  async post(text: string, thread?: string, broadcast = false): Promise<string> {
     if (text.trim() === "" || text.length > MAX_TEXT) throw new Error(`a Slack message must have 1 to ${MAX_TEXT} characters`);
+    if (broadcast && thread === undefined) throw new Error("only a thread reply can be broadcast");
     const answer = await this.call("chat.postMessage", {
       channel: this.options.channel,
       text: escapeText(text),
       unfurl_links: "false",
       unfurl_media: "false",
       ...(thread === undefined ? {} : { thread_ts: requireTimestamp(thread) }),
+      ...(broadcast ? { reply_broadcast: "true" } : {}),
     });
     if (answer.ts === undefined) throw new Error("Slack chat.postMessage: no message timestamp in the answer");
     return answer.ts;

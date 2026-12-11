@@ -6,6 +6,7 @@
 //
 //   bun <DCL>/tools/cli-dispatch.ts plan --host <name>
 //   bun <DCL>/tools/cli-dispatch.ts tick --host <name> [--init]
+//   bun <DCL>/tools/cli-dispatch.ts watch --host <name>   (only the pipeline watch)
 //   bun <DCL>/tools/cli-dispatch.ts status
 //   bun <DCL>/tools/cli-dispatch.ts pause [--project <name>] [--note <text>]
 //   bun <DCL>/tools/cli-dispatch.ts resume [--project <name>]
@@ -16,10 +17,11 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { loadConfig } from "./config.ts";
-import { defaultStatePath, runPause, runPlan, runStatus, runTick, type RunDeps } from "./dispatch-run.ts";
+import { defaultStatePath, runPause, runPlan, runStatus, runTick, runWatch, type RunDeps } from "./dispatch-run.ts";
 
 const USAGE = `usage: cli-dispatch.ts plan --host <name>
        cli-dispatch.ts tick --host <name> [--init]
+       cli-dispatch.ts watch --host <name>
        cli-dispatch.ts status
        cli-dispatch.ts pause [--project <name>] [--note <text>]
        cli-dispatch.ts resume [--project <name>]`;
@@ -45,6 +47,7 @@ for (let i = 0; i < rest.length; i++) {
 const allowed: Record<string, string[]> = {
   plan: ["host"],
   tick: ["host", "init"],
+  watch: ["host"],
   status: [],
   pause: ["project", "note"],
   resume: ["project"],
@@ -62,9 +65,9 @@ try {
 } catch (error) {
   fail(`loops.json: ${(error as Error).message}`);
 }
-// A tick first brings its dedicated clone up to date, since the fix for a refused dispatch
-// section may already be upstream; every other command reports it now.
-if (config.dispatchError && command !== "tick") fail(`loops.json: ${config.dispatchError}`);
+// A tick or watch first brings its dedicated clone up to date, since the fix for a refused
+// dispatch section may already be upstream; every other command reports it now.
+if (config.dispatchError && command !== "tick" && command !== "watch") fail(`loops.json: ${config.dispatchError}`);
 
 const deps: RunDeps = {
   root: ROOT,
@@ -77,6 +80,7 @@ const deps: RunDeps = {
 let code: number;
 if (command === "plan") code = runPlan(deps, { host: values.host });
 else if (command === "tick") code = runTick(deps, { host: values.host, init: flags.has("init") });
+else if (command === "watch") code = runWatch(deps, { host: values.host });
 else if (command === "status") code = runStatus(deps);
 else code = runPause(deps, { paused: command === "pause", project: values.project, note: values.note });
 process.exit(code);

@@ -235,6 +235,18 @@ and these extra rules:
   low-risk is fixed unattended. Anything else, or anything you are unsure about, is parked:
   `blocked`, `next-actor: owner`, `awaiting: decide`, a one-line diagnosis in `next-step`,
   no code change. Without a `Pipeline watch` section nothing is low-risk.
+- **Record the decision before any code change,** as a `## Pipeline handling` section in the
+  item (above `## Log`), committed and pushed; with Slack configured the watch posts it to
+  the failure's thread. Its first line is the decision, exactly `decision: fixing` or
+  `decision: handoff`. Fixing needs nothing more. A hand-off (you will not fix it, or a fix
+  attempt failed; it replaces an earlier `fixing`) is followed by a summary for an engineer
+  who has the project's repository but no access to the pipeline runner or the board:
+  what failed (pipeline, phase, commit, run); the decisive evidence, with log excerpts of at
+  most 40 lines in total; what you checked or tried and with what result; why you stopped
+  (the house rule, or the failed attempt); the suggested next step; and where any work is
+  (the pushed branch, or "nothing pushed"). Remove secrets, tokens, credentials, URLs with
+  credentials, cloud account IDs, e-mail addresses and other personal data from excerpts;
+  the watch's own redaction catches only known secret shapes. Then block the item as above.
 - **Fix the cause, never the symptom:** no deleted, skipped or loosened test, no swallowed
   error. Review and merge go as for any item.
 - **Verify** (for the `merged` item) on a green run of the pipeline whose commit is the

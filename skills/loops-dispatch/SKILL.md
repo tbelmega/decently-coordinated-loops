@@ -243,11 +243,26 @@ follows loops-pickup → Dispatched item. Absent or `enabled: false`, it starts 
   only while the project is unpaused, not excluded, and its whole `pipeline` block unchanged;
   its writes check the same on the tree they fetched. Its
   commits end in `(pipeline watch)` and start no quiet period. After filing, `claimCommand` runs once per new
-  item with `{pipeline}`, `{sha}`, `{run}` and `{item}` shell-quoted. With `slack`
-  (`channel` ID, `tokenFile`), each item gets one post when it is filed, merged and blocked:
-  recorded `pending` in `pipeline/<project>.json` first, then posted (the bot's own messages
-  are searched for the marker line first, so an uncertain post is not repeated), then
-  recorded `posted`; a failed post is retried next tick. What counts as low-risk is the
+  item with `{pipeline}`, `{sha}`, `{run}` and `{item}` shell-quoted. An item stays watched
+  until it is `tested` (or later), dropped or gone; once `merged` it takes no more red runs,
+  so a red run after the merge files a new item. With `slack` (`channel` ID, `tokenFile`),
+  each item gets one thread: `detected` opens it when the item is filed ("Pipeline failure
+  detected, agent is investigating." with the run's facts); replies follow, each at most
+  once: `fixing` when the item's `## Pipeline handling` says `decision: fixing` (naming
+  `execution.host`/slot, else the assignee), `handoff` when the item is `blocked` (also shown
+  in the channel, with the agent's hand-off summary, else the item's `next-step`), `fixed` at
+  `tested` (it names a green run only when the current status has one that contains the fix,
+  else it says the fix was verified on one), `resolved` when the watch drops it. Each event is recorded `pending` with its text
+  in `pipeline/<project>.json` first, then posted (the bot's own messages, in the thread for a
+  reply, are searched for the marker line first, so an uncertain post is not repeated), then
+  recorded `posted`; a failed post is retried next check, and a reply waits until its thread
+  is known. Before posting, anything shaped like a secret (cloud key IDs, Slack and GitHub
+  tokens, bearer tokens, `password=`/`secret=`/`token=`/API key values, private key blocks,
+  credentials in URLs) becomes `[redacted]`; a text longer than one message goes out as at
+  most three replies, then is cut with "(summary shortened)". Of the status command's
+  `summary` only one line is posted. `cli-dispatch.ts watch --host <name>` runs only this step,
+  under the tick's lock, fetch and authorization rules, and starts, probes and records no
+  dispatch work, so a short timer can run it between ticks. What counts as low-risk is the
   owner's `HOUSE-RULES.md → Pipeline watch`, which loops-pickup applies to these items.
 - **Snooze and revival.** When a dispatched item's run ends with the item in its claimed
   state or back in the one before the claim (a hold, such as a `verify` waiting for a

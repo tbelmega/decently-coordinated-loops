@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadConfig } from "./config.ts";
 import { t3Starter } from "./dispatch-t3.ts";
-import { runPause, runPlan, runStatus, runTick, type RunDeps } from "./dispatch-run.ts";
+import { runPause, runPlan, runStatus, runTick, runWatch, type RunDeps } from "./dispatch-run.ts";
 import { remoteRunner, type Remote } from "./dispatch-remote.ts";
 import { processStartTime } from "./lock.ts";
 import { CONTROL_FILE, controlText, defaultControl, readState } from "./dispatch-state.ts";
@@ -1802,12 +1802,33 @@ describe("pipeline watch", () => {
     pipeline: { [HOUSEHOLD]: { statusCommand: "ci-status", claimCommand: "ci-claim {pipeline} {sha} {run} {item}", slack: { channel: "C0123456", tokenFile: "~/.bot" }, ...extra } },
   });
 
-  interface Calls {
-    shell: string[];
-    posts: { text: string; marker: string; oldest: string }[];
+  interface Post {
+    text: string;
+    marker: string;
+    oldest: string;
+    thread?: string;
+    broadcast: boolean;
+    ts: string;
   }
 
-  function fakes(status: () => string, opts: { postFails?: boolean; found?: string[] } = {}): { calls: Calls; overrides: Partial<RunDeps> } {
+  interface Calls {
+    shell: string[];
+    posts: Post[];
+  }
+
+  const FOUND_TS = "1700000000.999999";
+
+  /** Edits the pipeline item on the remote board. */
+  function editItem(b: ReturnType<typeof board>, change: (text: string) => string, message: string): void {
+    b.push((session) => {
+      const path = join(session, `items/${SLUG}.md`);
+      writeFileSync(path, change(readFileSync(path, "utf8")));
+    }, message);
+  }
+
+  const handling = (section: string) => (text: string) => text.replace("\n## Log\n", `\n## Pipeline handling\n${section}\n\n## Log\n`);
+
+  function fakes(status: () => string, opts: { postFails?: boolean | ((marker: string) => boolean); found?: string[] } = {}): { calls: Calls; overrides: Partial<RunDeps> } {
     const calls: Calls = { shell: [], posts: [] };
     return {
       calls,
@@ -1816,11 +1837,12 @@ describe("pipeline watch", () => {
           calls.shell.push(command);
           return command === "ci-status" ? { status: 0, stdout: status(), stderr: "" } : { status: 0, stdout: "", stderr: "" };
         },
-        pipelinePost: (_slack, text, marker, oldest) => {
-          if (opts.postFails) throw new Error("slack down");
-          if (opts.found?.includes(marker)) return "found";
-          calls.posts.push({ text, marker, oldest });
-          return "posted";
+        pipelinePost: (_slack, message) => {
+          if (opts.postFails === true || (typeof opts.postFails === "function" && opts.postFails(message.marker))) throw new Error("slack down");
+          if (opts.found?.includes(message.marker)) return { how: "found", ts: FOUND_TS };
+          const ts = `1700000000.${String(calls.posts.length + 1).padStart(6, "0")}`;
+          calls.posts.push({ ...message, ts });
+          return { how: "posted", ts };
         },
         pipelineContains: (_project, ancestor, descendant) => ancestor === RED_SHA && descendant === GREEN_SHA,
       },
@@ -1836,9 +1858,10 @@ describe("pipeline watch", () => {
     expect([item.state, item.autonomy, item.project]).toEqual(["in-progress", "auto", HOUSEHOLD]);
     expect(b.read("BOARD.md")).toContain(`](items/${SLUG}.md)`);
     expect(calls.shell).toEqual(["ci-status", `ci-claim 'web' '${RED_SHA}' '7' '${SLUG}'`]);
-    expect(calls.posts.map((p) => p.marker)).toEqual([`pipeline-watch ${SLUG} filed`]);
+    expect(calls.posts.map((p) => [p.marker, p.thread, p.broadcast])).toEqual([[`pipeline-watch ${SLUG} detected`, undefined, false]]);
+    expect(calls.posts[0]!.text).toStartWith("Pipeline failure detected, agent is investigating.\n");
     const state = JSON.parse(b.read(`pipeline/${HOUSEHOLD}.json`));
-    expect(state.events.map((e: { status: string }) => e.status)).toEqual(["posted"]);
+    expect(state.events.map((e: { status: string; thread?: string; text?: string }) => [e.status, e.thread, e.text])).toEqual([["posted", calls.posts[0]!.ts, undefined]]);
     expect(readState(b.statePath)!.entries.map((e) => [e.slug, e.kind])).toEqual([[SLUG, "build"]]);
     expect(b.commits()).toContain(`File ${SLUG} (pipeline watch)`);
   }, PIPELINE_TICK_TIMEOUT_MS);
@@ -1884,15 +1907,15 @@ describe("pipeline watch", () => {
     expect(second.calls.posts).toEqual([]);
   }, PIPELINE_TICK_TIMEOUT_MS);
 
-  test("an item merged while the status command fails still gets its merged post", () => {
+  test("an item tested while the status command fails still gets its fixed reply in the item's thread", () => {
     const b = board({}, {}, { loops: pipeline(), worker: { kinds: ["verify"] } });
     let now = new Date(Date.now() + LATER);
     const first = fakes(() => redStatus);
     expect(runTick(b.deps({ ...first.overrides, now: () => now }), { host: HOST, init: true })).toBe(0);
     b.push((session) => {
       const path = join(session, `items/${SLUG}.md`);
-      writeFileSync(path, readFileSync(path, "utf8").replace("state: idea", "state: merged"));
-    }, "Merge the fix");
+      writeFileSync(path, readFileSync(path, "utf8").replace("state: idea", "state: tested"));
+    }, "Verify the fix");
     now = new Date(now.getTime() + 11 * 60_000);
     const down = fakes(() => redStatus);
     down.overrides.pipelineShell = (command) => {
@@ -1900,7 +1923,144 @@ describe("pipeline watch", () => {
       return { status: 1, stdout: "", stderr: "down" };
     };
     expect(runTick(b.deps({ ...down.overrides, now: () => now }), { host: HOST })).toBe(0);
-    expect(down.calls.posts.map((p) => p.marker)).toEqual([`pipeline-watch ${SLUG} merged`]);
+    expect(down.calls.posts.map((p) => [p.marker, p.thread])).toEqual([[`pipeline-watch ${SLUG} fixed`, first.calls.posts[0]!.ts]]);
+    expect(down.calls.posts[0]!.text).toStartWith("Fixed; verified on a green pipeline run that contains it.");
+  }, PIPELINE_TICK_TIMEOUT_MS);
+
+  test("a fixing decision posts one reply naming host and slot, once across ticks", () => {
+    const b = board({}, {}, { loops: pipeline(), worker: { kinds: ["verify"] } });
+    let now = new Date(Date.now() + LATER);
+    const { calls, overrides } = fakes(() => redStatus);
+    const deps = () => b.deps({ ...overrides, now: () => now });
+    expect(runTick(deps(), { host: HOST, init: true })).toBe(0);
+    editItem(
+      b,
+      (text) => handling("decision: fixing")(text.replace("state: idea", "state: in-progress").replace('assignee: "-"', "assignee: codex-a\nexecution:\n  host: worker-a\n  worktree: /home/u/slots/slot-2")),
+      "Start the fix",
+    );
+    for (let i = 0; i < 2; i++) {
+      now = new Date(now.getTime() + 11 * 60_000);
+      expect(runTick(deps(), { host: HOST })).toBe(0);
+    }
+    expect(calls.posts.map((p) => [p.marker, p.thread])).toEqual([
+      [`pipeline-watch ${SLUG} detected`, undefined],
+      [`pipeline-watch ${SLUG} fixing`, calls.posts[0]!.ts],
+    ]);
+    expect(calls.posts[1]!.text).toStartWith("Fix is in-progress, assigned to worker-a/slot-2. Do not try to fix in parallel.");
+  }, PIPELINE_TICK_TIMEOUT_MS);
+
+  test("a hand-off is broadcast in the thread with the agent's summary, secrets redacted", () => {
+    const b = board({}, {}, { loops: pipeline(), worker: { kinds: ["verify"] } });
+    let now = new Date(Date.now() + LATER);
+    const { calls, overrides } = fakes(() => redStatus);
+    expect(runTick(b.deps({ ...overrides, now: () => now }), { host: HOST, init: true })).toBe(0);
+    const summary = "What failed: deploy.\n\nkey AKIAABCDEFGHIJKLMNOP, token xoxb-1234-5678-abcdefghij, password=hunter2";
+    editItem(b, (text) => handling(`decision: handoff\n${summary}`)(text.replace("state: idea", "state: blocked")), "Hand off");
+    now = new Date(now.getTime() + 11 * 60_000);
+    expect(runTick(b.deps({ ...overrides, now: () => now }), { host: HOST })).toBe(0);
+    const reply = calls.posts[1]!;
+    expect([reply.marker, reply.thread, reply.broadcast]).toEqual([`pipeline-watch ${SLUG} handoff`, calls.posts[0]!.ts, true]);
+    expect(reply.text).toStartWith("Agent cannot fix autonomously, waiting for pick up by human engineer for attended session.");
+    expect(reply.text).toContain("key [redacted], token [redacted], password=[redacted]");
+    for (const secret of ["AKIA", "xoxb-", "hunter2"]) expect(reply.text).not.toContain(secret);
+  }, PIPELINE_TICK_TIMEOUT_MS);
+
+  test("a long hand-off is split into at most three replies, in order", () => {
+    const b = board({}, {}, { loops: pipeline(), worker: { kinds: ["verify"] } });
+    let now = new Date(Date.now() + LATER);
+    const { calls, overrides } = fakes(() => redStatus);
+    expect(runTick(b.deps({ ...overrides, now: () => now }), { host: HOST, init: true })).toBe(0);
+    const summary = Array.from({ length: 1500 }, (_, i) => `evidence line ${i}`).join("\n");
+    editItem(b, (text) => handling(`decision: handoff\n${summary}`)(text.replace("state: idea", "state: blocked")), "Hand off");
+    now = new Date(now.getTime() + 11 * 60_000);
+    expect(runTick(b.deps({ ...overrides, now: () => now }), { host: HOST })).toBe(0);
+    const replies = calls.posts.slice(1);
+    expect(replies.map((p) => [p.marker, p.thread, p.broadcast])).toEqual(
+      [1, 2, 3].map((i) => [`pipeline-watch ${SLUG} handoff ${i}/3`, calls.posts[0]!.ts, i === 1]),
+    );
+    expect(replies[0]!.text).toContain("evidence line 0\n");
+    expect(replies[2]!.text).toContain("(summary shortened)");
+  }, PIPELINE_TICK_TIMEOUT_MS);
+
+  test("an item's replies go out in order: a failed fixing reply holds back the hand-off", () => {
+    const b = board({}, {}, { loops: pipeline(), worker: { kinds: ["verify"] } });
+    let now = new Date(Date.now() + LATER);
+    const ok = fakes(() => redStatus);
+    expect(runTick(b.deps({ ...ok.overrides, now: () => now }), { host: HOST, init: true })).toBe(0);
+    editItem(b, (text) => handling("decision: handoff\nWhy: deploy credentials")(text.replace("state: idea", "state: blocked")), "Hand off after fixing");
+    // A fixing reply recorded earlier is still pending when the hand-off is recorded.
+    const fixingFails = fakes(() => redStatus, { postFails: (marker) => marker.endsWith(" fixing") });
+    const state = JSON.parse(b.read(`pipeline/${HOUSEHOLD}.json`));
+    b.push((session) => {
+      state.events.push({ slug: SLUG, pipeline: "web", event: "fixing", status: "pending", since: state.events[0].since, text: "Fix is in-progress, assigned to worker-a/slot-1. Do not try to fix in parallel." });
+      writeFileSync(join(session, `pipeline/${HOUSEHOLD}.json`), `${JSON.stringify(state, null, 2)}\n`);
+    }, "A pending fixing reply");
+    now = new Date(now.getTime() + 11 * 60_000);
+    expect(runTick(b.deps({ ...fixingFails.overrides, now: () => now }), { host: HOST })).toBe(0);
+    expect(fixingFails.calls.posts).toEqual([]);
+    now = new Date(now.getTime() + 11 * 60_000);
+    const later = fakes(() => redStatus);
+    expect(runTick(b.deps({ ...later.overrides, now: () => now }), { host: HOST })).toBe(0);
+    expect(later.calls.posts.map((p) => p.marker)).toEqual([`pipeline-watch ${SLUG} fixing`, `pipeline-watch ${SLUG} handoff`]);
+  }, PIPELINE_TICK_TIMEOUT_MS);
+
+  test("state from before threads finds its posted filed message and replies in its thread", () => {
+    const b = board({}, {}, { loops: pipeline(), worker: { kinds: ["verify"] } });
+    let now = new Date(Date.now() + LATER);
+    const ok = fakes(() => redStatus);
+    expect(runTick(b.deps({ ...ok.overrides, now: () => now }), { host: HOST, init: true })).toBe(0);
+    const state = JSON.parse(b.read(`pipeline/${HOUSEHOLD}.json`));
+    const since = state.events[0].since;
+    b.push((session) => {
+      state.events = [{ slug: SLUG, pipeline: "web", event: "filed", status: "posted", since }];
+      writeFileSync(join(session, `pipeline/${HOUSEHOLD}.json`), `${JSON.stringify(state, null, 2)}\n`);
+      const path = join(session, `items/${SLUG}.md`);
+      writeFileSync(path, readFileSync(path, "utf8").replace("state: idea", "state: blocked"));
+    }, "State written before threads; the item is blocked");
+    const upgraded = fakes(() => redStatus, { found: [`pipeline-watch ${SLUG} filed`] });
+    now = new Date(now.getTime() + 11 * 60_000);
+    expect(runTick(b.deps({ ...upgraded.overrides, now: () => now }), { host: HOST })).toBe(0);
+    expect(upgraded.calls.posts.map((p) => [p.marker, p.thread])).toEqual([[`pipeline-watch ${SLUG} handoff`, FOUND_TS]]);
+    const after = JSON.parse(b.read(`pipeline/${HOUSEHOLD}.json`));
+    expect(after.events.map((e: { event: string; status: string; thread?: string; marker?: string }) => [e.event, e.status, e.thread, e.marker])).toEqual([
+      ["detected", "posted", FOUND_TS, undefined],
+      ["handoff", "posted", undefined, undefined],
+    ]);
+  }, PIPELINE_TICK_TIMEOUT_MS);
+
+  test("a split reply interrupted after its first part sends only the rest, in order", () => {
+    const b = board({}, {}, { loops: pipeline(), worker: { kinds: ["verify"] } });
+    let now = new Date(Date.now() + LATER);
+    const ok = fakes(() => redStatus);
+    expect(runTick(b.deps({ ...ok.overrides, now: () => now }), { host: HOST, init: true })).toBe(0);
+    const summary = Array.from({ length: 1500 }, (_, i) => `evidence line ${i}`).join("\n");
+    editItem(b, (text) => handling(`decision: handoff\n${summary}`)(text.replace("state: idea", "state: blocked")), "Hand off");
+    const marker = (i: number) => `pipeline-watch ${SLUG} handoff ${i}/3`;
+    const partial = fakes(() => redStatus, { postFails: (m) => m === marker(2) });
+    now = new Date(now.getTime() + 11 * 60_000);
+    expect(runTick(b.deps({ ...partial.overrides, now: () => now }), { host: HOST })).toBe(0);
+    expect(partial.calls.posts.map((p) => p.marker)).toEqual([marker(1)]);
+    const rest = fakes(() => redStatus, { found: [marker(1)] });
+    now = new Date(now.getTime() + 11 * 60_000);
+    expect(runTick(b.deps({ ...rest.overrides, now: () => now }), { host: HOST })).toBe(0);
+    expect(rest.calls.posts.map((p) => p.marker)).toEqual([marker(2), marker(3)]);
+  }, PIPELINE_TICK_TIMEOUT_MS);
+
+  test("a reply waits for its thread; a detected message Slack already has gives the thread", () => {
+    const b = board({}, {}, { loops: pipeline(), worker: { kinds: ["verify"] } });
+    let now = new Date(Date.now() + LATER);
+    const failing = fakes(() => redStatus, { postFails: (marker) => marker.endsWith(" detected") });
+    expect(runTick(b.deps({ ...failing.overrides, now: () => now }), { host: HOST, init: true })).toBe(0);
+    editItem(b, (text) => text.replace("state: idea", "state: blocked"), "Hand off");
+    now = new Date(now.getTime() + 11 * 60_000);
+    expect(runTick(b.deps({ ...failing.overrides, now: () => now }), { host: HOST })).toBe(0);
+    expect(failing.calls.posts).toEqual([]);
+    const found = fakes(() => redStatus, { found: [`pipeline-watch ${SLUG} detected`] });
+    now = new Date(now.getTime() + 11 * 60_000);
+    expect(runTick(b.deps({ ...found.overrides, now: () => now }), { host: HOST })).toBe(0);
+    expect(found.calls.posts.map((p) => [p.marker, p.thread])).toEqual([[`pipeline-watch ${SLUG} handoff`, FOUND_TS]]);
+    const state = JSON.parse(b.read(`pipeline/${HOUSEHOLD}.json`));
+    expect(state.events.map((e: { event: string; status: string }) => [e.event, e.status])).toEqual([["detected", "posted"], ["handoff", "posted"]]);
   }, PIPELINE_TICK_TIMEOUT_MS);
 
   test("a disable published during one project's status command keeps the next project's command from running", () => {
@@ -1959,11 +2119,11 @@ describe("pipeline watch", () => {
     });
     const { calls, overrides } = fakes(() => twoRed);
     const post = overrides.pipelinePost!;
-    overrides.pipelinePost = (slack, text, marker, oldest) => {
+    overrides.pipelinePost = (slack, message) => {
       if (calls.posts.length === 0) {
         b.push((session) => writeFileSync(join(session, CONTROL_FILE), controlText({ ...defaultControl(), pausedProjects: [HOUSEHOLD] })), "Pause the project");
       }
-      return post(slack, text, marker, oldest);
+      return post(slack, message);
     };
     expect(runTick(b.deps(overrides), { host: HOST, init: true })).toBe(0);
     expect(calls.posts.length).toBe(1);
@@ -2010,7 +2170,7 @@ describe("pipeline watch", () => {
     expect(runTick(b.deps(failing.overrides), { host: HOST, init: true })).toBe(0);
     expect(b.out.some((line) => line.startsWith(`WARN pipeline ${HOUSEHOLD}: slack`))).toBe(true);
     expect(JSON.parse(b.read(`pipeline/${HOUSEHOLD}.json`)).events[0].status).toBe("pending");
-    const found = fakes(() => redStatus, { found: [`pipeline-watch ${SLUG} filed`] });
+    const found = fakes(() => redStatus, { found: [`pipeline-watch ${SLUG} detected`] });
     expect(runTick(b.deps(found.overrides), { host: HOST })).toBe(0);
     expect(found.calls.posts).toEqual([]);
     expect(found.calls.shell).toEqual([]);
@@ -2020,7 +2180,7 @@ describe("pipeline watch", () => {
   test("an idle item is dropped when a green run contains its commit", () => {
     const b = board({}, {}, { loops: pipeline(), worker: { kinds: ["verify"] } });
     let status = redStatus;
-    const { overrides } = fakes(() => status);
+    const { calls, overrides } = fakes(() => status);
     let now = new Date(Date.now() + LATER);
     const deps = () => b.deps({ ...overrides, now: () => now });
     expect(runTick(deps(), { host: HOST, init: true })).toBe(0);
@@ -2030,6 +2190,38 @@ describe("pipeline watch", () => {
     expect(runTick(deps(), { host: HOST })).toBe(0);
     expect(b.out).toContain(`PIPELINE DROP ${SLUG} green=bbbbbbb`);
     expect(b.item(SLUG).state).toBe("dropped");
+    expect(calls.posts.map((p) => [p.marker, p.thread])).toEqual([
+      [`pipeline-watch ${SLUG} detected`, undefined],
+      [`pipeline-watch ${SLUG} resolved`, calls.posts[0]!.ts],
+    ]);
+    expect(calls.posts[1]!.text).toStartWith("Pipeline is green again at bbbbbbb without an agent fix; closing.");
+  }, PIPELINE_TICK_TIMEOUT_MS);
+
+  test("watch runs the pipeline watch alone: it files and posts, but starts, probes and records no dispatch work", () => {
+    const b = board({}, {}, { loops: pipeline() });
+    const { calls, overrides } = fakes(() => redStatus);
+    expect(runWatch(b.deps(overrides), { host: HOST })).toBe(0);
+    expect(b.out).toContain(`PIPELINE FILE ${SLUG} run=7`);
+    expect(b.item(SLUG).state).toBe("idea");
+    expect(calls.posts.map((p) => p.marker)).toEqual([`pipeline-watch ${SLUG} detected`]);
+    expect(lines(b.out, "WORKER ")).toEqual([]);
+    expect(lines(b.out, "START")).toEqual([]);
+    expect(b.fake.read().threads).toEqual([]);
+    expect(existsSync(b.statePath)).toBe(false);
+  }, PIPELINE_TICK_TIMEOUT_MS);
+
+  test("watch refuses another control host, a held lock, and obeys pause", () => {
+    const b = board({}, {}, { loops: pipeline() });
+    const { calls, overrides } = fakes(() => redStatus);
+    expect(runWatch(b.deps(overrides), { host: "elsewhere" })).toBe(2);
+    const lock = join(b.clone, ".loops-sync.lock");
+    writeFileSync(lock, JSON.stringify({ pid: process.ppid, startedAt: "2000-01-01T00:00:00.000Z", pidStart: processStartTime(process.ppid) }));
+    expect(runWatch(b.deps(overrides), { host: HOST })).toBe(1);
+    expect(lines(b.out, "ERROR=").at(-1)).toBe("ERROR=another sync, tick or pause holds the data repo lock");
+    rmSync(lock);
+    expect(runPause(b.deps(), { paused: true })).toBe(0);
+    expect(runWatch(b.deps(overrides), { host: HOST })).toBe(0);
+    expect(calls.shell).toEqual([]);
   }, PIPELINE_TICK_TIMEOUT_MS);
 
   test("a failing or invalid status command is one WARN and files nothing", () => {

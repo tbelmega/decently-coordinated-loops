@@ -8,11 +8,18 @@
 //   appended to that item's log; another phase gets its own item.
 // - An open item that no agent has started is dropped when a green run of its pipeline
 //   contains every red commit the item stands for.
-// - With Slack configured, each item gets at most one `filed`, `merged` and `blocked` event,
-//   recorded `pending` before it is posted and `posted` after.
+// - An item stays open until it is tested (or later), dropped, or gone; a merged item takes no
+//   more red runs, so a red run after the merge files a new item.
+// - With Slack configured, each item gets one thread: `detected` opens it when the item is
+//   filed; `fixing`, `handoff`, `fixed` and `resolved` reply in it, each at most once. An event
+//   is recorded `pending` with its text before it is posted, and `posted` after.
 import type { PipelineRun, PipelineStatus } from "./pipeline-contract.ts";
+import { redact, splitParts, type Handling } from "./pipeline-text.ts";
 
-export type WatchEventKind = "filed" | "merged" | "blocked";
+export const WATCH_EVENT_KINDS = ["detected", "fixing", "handoff", "fixed", "resolved"] as const;
+/** Events of state files written before threads; read and migrated, never written. */
+const LEGACY_EVENT_KINDS = ["filed", "merged", "blocked"];
+export type WatchEventKind = (typeof WATCH_EVENT_KINDS)[number];
 
 export interface OpenItem {
   pipeline: string;
@@ -32,6 +39,13 @@ export interface WatchEvent {
   status: "pending" | "posted";
   /** When the event was recorded, ISO 8601; a lookup for an uncertain post starts here. */
   since: string;
+  /** The message without its marker, redacted; kept until the event is posted. */
+  text?: string;
+  /** A posted `detected` event's message timestamp: the item's Slack thread. */
+  thread?: string;
+  /** The marker to look up and post with, when it is not the event's own: a `detected` event
+   * migrated from a `filed` one keeps that event's marker. */
+  marker?: string;
 }
 
 export interface WatchState {
@@ -48,6 +62,15 @@ export interface ItemView {
   state: string;
   /** A dispatch claim or an assignee other than "-". */
   started: boolean;
+  /** Where the work runs: `execution.host` and the worktree's last path segment. */
+  host?: string;
+  slot?: string;
+  assignee?: string;
+  /** The item's `## Pipeline handling` section, null when absent or malformed. */
+  handling?: Handling | null;
+  nextStep?: string;
+  /** `links.head-sha`: the fix's commit. */
+  headSha?: string;
 }
 
 export interface WatchInput {
@@ -90,6 +113,9 @@ export interface WatchPlan {
 const SEEN_LIMIT = 500;
 const POSTED_KEEP_MS = 30 * 24 * 3_600_000;
 const INTEGRATED = new Set(["merged", "tested", "delivered", "accepted"]);
+const VERIFIED = new Set(["tested", "delivered", "accepted"]);
+/** The status command's summary is quoted on one line, at most this long. */
+const SUMMARY_MAX = 300;
 
 export function emptyWatchState(): WatchState {
   return { version: 1, checkedAt: null, seen: [], open: [], events: [] };
@@ -118,19 +144,49 @@ export function parseWatchState(text: string): WatchState {
     !events.every(
       (entry) =>
         strings(entry, ["slug", "pipeline", "event", "status", "since"]) &&
-        ["filed", "merged", "blocked"].includes((entry as WatchEvent).event) &&
-        ["pending", "posted"].includes((entry as WatchEvent).status),
+        [...WATCH_EVENT_KINDS, ...LEGACY_EVENT_KINDS].includes((entry as WatchEvent).event) &&
+        ["pending", "posted"].includes((entry as WatchEvent).status) &&
+        ["text", "thread", "marker"].every((key) => entry[key] === undefined || typeof entry[key] === "string"),
     )
   ) {
     throw new Error("events is malformed");
   }
+  const openItems = (open as OpenItem[]).map(({ pipeline, phase, slug, sha, shas }) => ({ pipeline, phase, slug, sha, shas: [...shas] }));
   return {
     version: 1,
     checkedAt: checkedAt as string | null,
     seen: seen as string[],
-    open: (open as OpenItem[]).map(({ pipeline, phase, slug, sha, shas }) => ({ pipeline, phase, slug, sha, shas: [...shas] })),
-    events: (events as WatchEvent[]).map(({ slug, pipeline, event, status, since }) => ({ slug, pipeline, event, status, since })),
+    open: openItems,
+    events: (events as WatchEvent[]).flatMap((entry) => migrateEvent(entry, openItems)).map(({ slug, pipeline, event, status, since, text, thread, marker }) => ({
+      slug,
+      pipeline,
+      event,
+      status,
+      since,
+      ...(text === undefined ? {} : { text }),
+      ...(thread === undefined ? {} : { thread }),
+      ...(marker === undefined ? {} : { marker }),
+    })),
   };
+}
+
+/** A `filed` event, posted or not, becomes a pending `detected` event that keeps the old
+ * marker: the next check finds the old message by it and takes its timestamp as the item's
+ * thread, or posts it (from the open item's facts) when it never went out. Legacy `merged` and
+ * `blocked` events are dropped: a merge is no longer posted, and a blocked item gets its
+ * hand-off reply from the board state. */
+function migrateEvent(entry: WatchEvent, open: OpenItem[]): WatchEvent[] {
+  const kind: string = entry.event;
+  if (!LEGACY_EVENT_KINDS.includes(kind)) return [entry];
+  if (kind !== "filed") return [];
+  const item = open.find((candidate) => candidate.slug === entry.slug);
+  const text = [
+    "Pipeline failure detected, agent is investigating.",
+    `Pipeline: ${entry.pipeline}`,
+    ...(item ? [`Failed phase: ${item.phase}`, `Commit: ${shortSha(item.sha)}`] : []),
+    `Item: ${entry.slug}`,
+  ].join("\n");
+  return [{ slug: entry.slug, pipeline: entry.pipeline, event: "detected", status: "pending", since: entry.since, text, marker: `pipeline-watch ${entry.slug} filed` }];
 }
 
 export function watchStateText(state: WatchState): string {
@@ -199,9 +255,49 @@ export function pipelineItemText(project: string, slug: string, run: PipelineRun
   return lines.join("\n");
 }
 
-function record(events: WatchEvent[], slug: string, pipeline: string, event: WatchEventKind, now: Date): void {
+function record(events: WatchEvent[], slug: string, pipeline: string, event: WatchEventKind, text: string, now: Date): void {
   if (events.some((entry) => entry.slug === slug && entry.event === event)) return;
-  events.push({ slug, pipeline, event, status: "pending", since: now.toISOString() });
+  // A reply needs the thread its detected message opens: one still to be posted, or posted
+  // with its timestamp (a detected event migrated from before threads has none).
+  if (event !== "detected" && !events.some((entry) => entry.slug === slug && entry.event === "detected" && (entry.status === "pending" || entry.thread !== undefined))) return;
+  events.push({ slug, pipeline, event, status: "pending", since: now.toISOString(), text: redact(text) });
+}
+
+/** The first line, redacted before it is shortened: half a secret has no known shape. */
+function oneLine(text: string): string {
+  const line = redact(text).trim().split("\n")[0] ?? "";
+  return line.length > SUMMARY_MAX ? `${line.slice(0, SUMMARY_MAX - 3)}...` : line;
+}
+
+function detectedText(project: string, slug: string, run: PipelineRun): string {
+  return [
+    "Pipeline failure detected, agent is investigating.",
+    `Project: ${project}`,
+    `Pipeline: ${run.name} (branch ${run.branch})`,
+    `Failed phase: ${run.failedPhase}`,
+    `Commit: ${shortSha(run.sha)} (run ${run.runId})`,
+    ...(run.summary ? [`Summary: ${oneLine(run.summary)}`] : []),
+    ...(run.logUrl ? [`Log: ${run.logUrl}`] : []),
+    `Item: ${slug}`,
+  ].join("\n");
+}
+
+function fixingText(slug: string, view: ItemView): string {
+  const who = view.host ? `${view.host}/${view.slot ?? "-"}` : view.assignee && view.assignee !== "-" ? view.assignee : "an agent";
+  return `Fix is in-progress, assigned to ${who}. Do not try to fix in parallel.\nItem: ${slug}`;
+}
+
+function handoffText(slug: string, view: ItemView): string {
+  const summary = view.handling?.decision === "handoff" && view.handling.summary ? view.handling.summary : view.nextStep ? `Next step: ${view.nextStep}` : "";
+  return ["Agent cannot fix autonomously, waiting for pick up by human engineer for attended session.", `Item: ${slug}`, ...(summary ? ["", summary] : [])].join("\n");
+}
+
+/** Names a green run only when it provably contains the fix; otherwise says what the item's
+ * verification established, never an unrelated commit. */
+function fixedText(slug: string, view: ItemView, green: PipelineRun | undefined, contains: WatchInput["contains"]): string {
+  const fix = view.headSha ? `Fixed in ${shortSha(view.headSha)}` : "Fixed";
+  const proven = view.headSha !== undefined && green !== undefined && contains(view.headSha, green.sha) === true;
+  return `${fix}; ${proven ? `pipeline green at ${shortSha(green.sha)}.` : "verified on a green pipeline run that contains it."}\nItem: ${slug}`;
 }
 
 export function planWatch(input: WatchInput): WatchPlan {
@@ -212,17 +308,21 @@ export function planWatch(input: WatchInput): WatchPlan {
   const change: ItemChange[] = [];
   const notes: string[] = [];
   const reserved = new Set<string>();
+  const greenOf = (pipeline: string) => input.status.pipelines.find((run) => run.name === pipeline && run.state === "green");
 
   // Open items first: their board state decides events and whether they stay open.
   let open: OpenItem[] = [];
+  const views = new Map<string, ItemView>();
   for (const entry of input.state.open.map((item) => ({ ...item, shas: [...item.shas] }))) {
     const view = input.item(entry.slug);
     if (view === null || view.state === "dropped") continue;
-    if (INTEGRATED.has(view.state)) {
-      if (input.slack) record(events, entry.slug, entry.pipeline, "merged", now);
+    if (input.slack && view.handling?.decision === "fixing") record(events, entry.slug, entry.pipeline, "fixing", fixingText(entry.slug, view), now);
+    if (input.slack && view.state === "blocked") record(events, entry.slug, entry.pipeline, "handoff", handoffText(entry.slug, view), now);
+    if (VERIFIED.has(view.state)) {
+      if (input.slack) record(events, entry.slug, entry.pipeline, "fixed", fixedText(entry.slug, view, greenOf(entry.pipeline), input.contains), now);
       continue;
     }
-    if (view.state === "blocked" && input.slack) record(events, entry.slug, entry.pipeline, "blocked", now);
+    views.set(entry.slug, view);
     open.push(entry);
   }
 
@@ -230,10 +330,11 @@ export function planWatch(input: WatchInput): WatchPlan {
     if (run.state === "green") {
       const keep: OpenItem[] = [];
       for (const entry of open) {
-        const view = input.item(entry.slug);
-        const idle = entry.pipeline === run.name && view !== null && view.state === "idea" && !view.started;
+        const view = views.get(entry.slug);
+        const idle = entry.pipeline === run.name && view !== undefined && view.state === "idea" && !view.started;
         if (idle && entry.shas.every((sha) => input.contains(sha, run.sha) === true)) {
           change.push({ slug: entry.slug, log: `${today}: Dropped by the pipeline watch: run ${run.runId} at ${shortSha(run.sha)} is green and contains ${entry.shas.map(shortSha).join(", ")}.`, drop: true });
+          if (input.slack) record(events, entry.slug, entry.pipeline, "resolved", `Pipeline is green again at ${shortSha(run.sha)} without an agent fix; closing.\nItem: ${entry.slug}`, now);
           notes.push(`DROP ${entry.slug} green=${shortSha(run.sha)}`);
         } else keep.push(entry);
       }
@@ -248,7 +349,10 @@ export function planWatch(input: WatchInput): WatchPlan {
       notes.push(`SKIP ${input.project}/${run.name} run=${run.runId} claimed-by-someone-else`);
       continue;
     }
-    const existing = open.find((entry) => entry.pipeline === run.name && entry.phase === run.failedPhase);
+    const existing = open.find((entry) => {
+      const state = views.get(entry.slug)?.state;
+      return entry.pipeline === run.name && entry.phase === run.failedPhase && !(state !== undefined && INTEGRATED.has(state));
+    });
     if (existing) {
       if (!existing.shas.includes(run.sha)) existing.shas.push(run.sha);
       change.push({ slug: existing.slug, log: `${today}: The pipeline watch saw another red ${runLine(run)}.` });
@@ -259,19 +363,21 @@ export function planWatch(input: WatchInput): WatchPlan {
     reserved.add(slug);
     file.push({ slug, run, text: pipelineItemText(input.project, slug, run, today) });
     open.push({ pipeline: run.name, phase: run.failedPhase!, slug, sha: run.sha, shas: [run.sha] });
-    if (input.slack) record(events, slug, run.name, "filed", now);
+    if (input.slack) record(events, slug, run.name, "detected", detectedText(input.project, slug, run), now);
     notes.push(`FILE ${slug} run=${run.runId}`);
   }
 
   const cutoff = now.getTime() - POSTED_KEEP_MS;
+  // An item with a pending event keeps all its records (its replies need the detected thread);
+  // an open item keeps them too, so a long-blocked item is never posted twice.
+  const keepAll = new Set([...open.map((item) => item.slug), ...events.filter((entry) => entry.status === "pending").map((entry) => entry.slug)]);
   return {
     state: {
       version: 1,
       checkedAt: now.toISOString(),
       seen: seen.slice(-SEEN_LIMIT),
       open,
-      // An open item keeps every event record, so a long-blocked item is never posted twice.
-      events: events.filter((entry) => entry.status === "pending" || open.some((item) => item.slug === entry.slug) || Date.parse(entry.since) >= cutoff),
+      events: events.filter((entry) => keepAll.has(entry.slug) || Date.parse(entry.since) >= cutoff),
     },
     file,
     change,
@@ -279,16 +385,23 @@ export function planWatch(input: WatchInput): WatchPlan {
   };
 }
 
-/** The Slack text for an event; its last line is the marker that finds it again. */
-export function eventText(project: string, event: WatchEvent, open: OpenItem | undefined): string {
-  const where = `${project}: pipeline ${event.pipeline}`;
-  const body =
-    event.event === "filed"
-      ? `${where} is red${open ? ` at ${shortSha(open.sha)} (${open.phase})` : ""}. Fix item ${event.slug} is filed; central dispatch picks it up.`
-      : event.event === "merged"
-        ? `${where}: the fix in ${event.slug} is merged. A green run of a commit containing it confirms it.`
-        : `${where}: ${event.slug} needs the owner; the agent blocked it instead of changing anything.`;
-  return `${body}\n${eventMarker(event)}`;
+export interface EventPart {
+  /** The message, ending with its marker line. */
+  text: string;
+  marker: string;
+  /** Also shown in the channel, not only in the thread. */
+  broadcast: boolean;
+}
+
+/** The Slack messages for an event: its text, redacted again, split into at most three parts,
+ * each ending with a marker that finds it again. Only the first hand-off part is broadcast. */
+export function eventParts(event: WatchEvent): EventPart[] {
+  const marker = event.marker ?? eventMarker(event);
+  return splitParts(redact(event.text ?? `${event.event}: ${event.slug}`), marker).map((text, index) => ({
+    text,
+    marker: text.split("\n").at(-1)!,
+    broadcast: event.event === "handoff" && index === 0,
+  }));
 }
 
 export function eventMarker(event: Pick<WatchEvent, "slug" | "event">): string {

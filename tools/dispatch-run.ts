@@ -95,11 +95,11 @@ import { insertActiveRow, replaceActiveRow } from "./render.ts";
 import type { PipelineConfig, PipelineSlackConfig } from "./pipeline/pipeline-config.ts";
 import { parsePipelineStatus, type PipelineStatus } from "./pipeline/pipeline-contract.ts";
 import { gitContains } from "./pipeline/pipeline-git.ts";
+import { parseHandling } from "./pipeline/pipeline-text.ts";
 import {
   claimCommandText,
   emptyWatchState,
-  eventMarker,
-  eventText,
+  eventParts,
   parseWatchState,
   planWatch,
   watchDue,
@@ -133,12 +133,30 @@ export interface RunDeps {
   /** Runs a pipeline status or claim command on the control host through its login shell
    * (tests pass a fake). `status` is null when the command timed out or could not start. */
   pipelineShell?(command: string, timeoutMs: number): ShellResult;
-  /** Posts one pipeline watch message unless the channel already has its marker; throws on
-   * failure (tests pass a fake). */
-  pipelinePost?(slack: PipelineSlackConfig, text: string, marker: string, oldest: string): "posted" | "found";
+  /** Posts one pipeline watch message unless the channel (or the thread) already has its
+   * marker; throws on failure (tests pass a fake). */
+  pipelinePost?(slack: PipelineSlackConfig, message: PipelineMessage): PipelinePosted;
   /** Whether `ancestor` is contained in `descendant` in the project's local repository; null
    * when that cannot be told (tests pass a fake). */
   pipelineContains?(project: string, ancestor: string, descendant: string): boolean | null;
+}
+
+export interface PipelineMessage {
+  /** Ends with `marker` as its last line. */
+  text: string;
+  marker: string;
+  /** Slack timestamp where the lookup for an earlier post starts. */
+  oldest: string;
+  /** The thread to reply in; absent for a top-level message. */
+  thread?: string;
+  /** A thread reply also shown in the channel. */
+  broadcast: boolean;
+}
+
+export interface PipelinePosted {
+  how: "posted" | "found";
+  /** The message's timestamp. */
+  ts: string;
 }
 
 export interface ShellResult {
@@ -154,15 +172,13 @@ function loginShell(command: string, timeoutMs: number): ShellResult {
 
 const PIPELINE_SLACK_CLI = fileURLToPath(new URL("./cli-pipeline-slack.ts", import.meta.url));
 
-function postWithCli(slack: PipelineSlackConfig, text: string, marker: string, oldest: string): "posted" | "found" {
-  const result = spawnSync(
-    process.execPath,
-    [PIPELINE_SLACK_CLI, "--channel", slack.channel, "--token-file", slack.tokenFile, "--marker", marker, "--oldest", oldest],
-    { input: text, encoding: "utf8", timeout: 60_000 },
-  );
-  const answer = (result.stdout ?? "").trim();
-  if (result.status === 0 && answer.startsWith("POSTED=")) return "posted";
-  if (result.status === 0 && answer.startsWith("FOUND=")) return "found";
+function postWithCli(slack: PipelineSlackConfig, message: PipelineMessage): PipelinePosted {
+  const args = [PIPELINE_SLACK_CLI, "--channel", slack.channel, "--token-file", slack.tokenFile, "--marker", message.marker, "--oldest", message.oldest];
+  if (message.thread !== undefined) args.push("--thread", message.thread);
+  if (message.broadcast) args.push("--broadcast", "yes");
+  const result = spawnSync(process.execPath, args, { input: message.text, encoding: "utf8", timeout: 60_000 });
+  const answer = /^(POSTED|FOUND)=(\d{10}\.\d{6})$/.exec((result.stdout ?? "").trim());
+  if (result.status === 0 && answer) return { how: answer[1] === "POSTED" ? "posted" : "found", ts: answer[2]! };
   throw new Error(((result.stderr ?? "").trim().split("\n")[0] || result.error?.message || `exit ${result.status}`).slice(0, 200));
 }
 
@@ -471,7 +487,17 @@ function itemView(read: Reader, slug: string): ItemView | null {
     if (text === null) continue;
     try {
       const item = parseItemFileText(path, text);
-      return { state: item.state, started: activeClaimToken(text) !== null || (item.assignee !== undefined && item.assignee !== "-" && item.assignee !== "") };
+      const worktree = item.execution?.worktree?.replace(/\/+$/, "");
+      return {
+        state: item.state,
+        started: activeClaimToken(text) !== null || (item.assignee !== undefined && item.assignee !== "-" && item.assignee !== ""),
+        ...(item.execution?.host ? { host: item.execution.host } : {}),
+        ...(worktree ? { slot: basename(worktree) } : {}),
+        ...(item.assignee ? { assignee: item.assignee } : {}),
+        handling: parseHandling(text),
+        nextStep: item.nextStep,
+        ...(item.links.headSha ? { headSha: item.links.headSha } : {}),
+      };
     } catch {
       return { state: "unknown", started: true };
     }
@@ -1373,8 +1399,9 @@ class Tick {
     return gitContains(repo, ancestor, descendant);
   }
 
-  /** Posts every pending event, then records the delivered ones as posted. An event whose post
-   * may have reached Slack before the record failed is found again by its marker next time. */
+  /** Posts every pending event, then records the delivered ones as posted. A `detected` event
+   * opens the item's thread; a reply waits until that thread is known. A post that may have
+   * reached Slack before the record failed is found again by its marker next time. */
   private postPending(project: string, block: PipelineConfig, statePath: string): void {
     const slack = block.slack;
     if (!slack) return;
@@ -1387,27 +1414,49 @@ class Tick {
       return;
     }
     const post = this.deps.pipelinePost ?? postWithCli;
-    const delivered: string[] = [];
-    for (const event of state.events) {
-      if (event.status !== "pending") continue;
-      if (!this.freshAllowed(project, block)) break;
-      const open = state.open.find((entry) => entry.slug === event.slug);
+    const key = (event: { slug: string; event: string }) => `${event.slug} ${event.event}`;
+    const threads = new Map(state.events.flatMap((event) => (event.event === "detected" && event.thread ? [[event.slug, event.thread] as const] : [])));
+    const delivered = new Map<string, string>();
+    // Each item's events go out in the order they were recorded (detected first): one that
+    // is not delivered holds back the item's later ones, so a retried reply never lands after
+    // a newer one. Other items go on.
+    const held = new Set<string>();
+    let allowed = true;
+    for (const event of state.events.filter((entry) => entry.status === "pending")) {
+      if (held.has(event.slug)) continue;
+      const thread = event.event === "detected" ? undefined : threads.get(event.slug);
+      if (event.event !== "detected" && thread === undefined) {
+        held.add(event.slug);
+        continue;
+      }
+      let first: string | undefined;
       try {
-        post(slack, eventText(project, event, open), eventMarker(event), slackOldest(event.since));
-        delivered.push(eventMarker(event));
+        for (const part of eventParts(event)) {
+          allowed = this.freshAllowed(project, block);
+          if (!allowed) break;
+          const posted = post(slack, { text: part.text, marker: part.marker, oldest: slackOldest(event.since), thread, broadcast: part.broadcast });
+          first ??= posted.ts;
+        }
       } catch (error) {
         this.deps.out(`WARN pipeline ${project}: slack ${event.event} for ${event.slug}: ${(error as Error).message}`);
+        held.add(event.slug);
+        continue;
       }
+      if (!allowed) break;
+      delivered.set(key(event), first!);
+      if (event.event === "detected") threads.set(event.slug, first!);
     }
-    if (!delivered.length) return;
+    if (!delivered.size) return;
     const outcome = this.write(
       (read) => {
         const fresh = readWatchState(read, statePath);
         let changed = false;
         const events = fresh.events.map((event) => {
-          if (event.status !== "pending" || !delivered.includes(eventMarker(event))) return event;
+          const ts = delivered.get(key(event));
+          if (event.status !== "pending" || ts === undefined) return event;
           changed = true;
-          return { ...event, status: "posted" as const };
+          const { text: _text, marker: _marker, ...rest } = event;
+          return { ...rest, status: "posted" as const, ...(event.event === "detected" ? { thread: ts } : {}) };
         });
         if (!changed) return null;
         if (!this.watchAllowed(project, block, read)) return null;
@@ -1883,6 +1932,59 @@ export function runTick(deps: RunDeps, opts: { host?: string; init?: boolean }):
       }
     }
     deps.out(`DISPATCHED=${state.entries.length} STARTED_THIS_TICK=${started}`);
+    return tick.code;
+  } catch (error) {
+    if (!(error instanceof LockLost)) throw error;
+    deps.out(LOCK_LOST);
+    return 1;
+  } finally {
+    releaseOwnLock(deps.root);
+  }
+}
+
+/** `watch`: only the pipeline watch, under the same lock, sync and authorization rules as a
+ * tick. It never observes, probes, claims or starts dispatch work, and never writes the
+ * dispatch state file. */
+export function runWatch(deps: RunDeps, opts: { host?: string }): number {
+  if (deps.config.dispatchError) {
+    const fetched = refetchRefusedConfig(deps);
+    if (typeof fetched === "number") return fetched;
+    deps = { ...deps, config: fetched };
+  }
+  const initial = deps.config.dispatch;
+  if (!initial) return offLine(deps);
+  if (!initial.enabled) {
+    deps.out("ERROR=central dispatch is disabled (dispatch.enabled is false)");
+    return 2;
+  }
+  const problem = hostProblem(initial, opts.host);
+  if (problem) {
+    deps.out(`ERROR=${problem}`);
+    return 2;
+  }
+  if (!enterRun(deps)) return 1;
+  try {
+    const repaired = repairClone(deps.root, IGNORE);
+    if (!repaired.ok) {
+      deps.out(`ERROR=${repaired.problem}`);
+      return 2;
+    }
+    for (const note of repaired.repaired) deps.out(`REPAIRED ${note}`);
+    const synced = syncCheckout(deps.root, IGNORE);
+    if (!synced.ok || synced.behind) {
+      deps.out(`ERROR=could not bring the clone up to date: ${synced.ok ? "fast-forward failed" : synced.detail}`);
+      return 1;
+    }
+    const session = openSession(deps, deps.config, false);
+    if (typeof session === "string") {
+      deps.out(`ERROR=${session}`);
+      return 2;
+    }
+    // In memory only: the watch never changes the dispatch state.
+    const tick = new Tick(session, readState(deps.statePath) ?? emptyState());
+    if (!tick.reload()) return tick.code;
+    tick.watchPipelines();
+    tick.flushJournal();
     return tick.code;
   } catch (error) {
     if (!(error instanceof LockLost)) throw error;

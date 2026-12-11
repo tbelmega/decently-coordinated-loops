@@ -44,6 +44,19 @@ describe("post", () => {
     expect(calls[0]!.params.thread_ts).toBe("1700000000.000100");
   });
 
+  test("a thread reply can also be shown in the channel", async () => {
+    const { slack, calls } = client([{ ok: true, ts: "1700000001.000100" }, { ok: true, ts: "1700000001.000200" }]);
+    await slack.post("Handed off", "1700000000.000100", true);
+    expect(calls[0]!.params.reply_broadcast).toBe("true");
+    await slack.post("Plain", "1700000000.000100");
+    expect(calls[1]!.params.reply_broadcast).toBeUndefined();
+  });
+
+  test("broadcast needs a thread", async () => {
+    const { slack } = client([{ ok: true, ts: "1700000001.000100" }]);
+    await expect(slack.post("x", undefined, true)).rejects.toThrow("thread");
+  });
+
   test("escapes control characters, so text cannot ping or disguise a link", async () => {
     const { slack, calls } = client([{ ok: true, ts: "1700000000.000100" }]);
     await slack.post("<!channel> <@U1> a & b <https://x.test|y>");
