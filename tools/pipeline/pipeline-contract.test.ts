@@ -30,6 +30,8 @@ describe("parsePipelineStatus", () => {
     [text([{ ...red, logUrl: "file:///etc/passwd" }]), "logUrl must be an http(s) URL"],
     [text([{ ...red, logUrl: "http://x/$(id)" }]), undefined],
     [text([red, red]), 'pipeline "web" is listed twice'],
+    [text([{ ...red, summary: undefined }]), "summary is required for a red run"],
+    [text([{ ...red, logUrl: undefined }]), "logUrl is required for a red run"],
     [text([{ ...red, command: "x" }]), 'unknown key "command"'],
   ])("rejects or keeps as text: %s", (input, message) => {
     if (message === undefined) expect(parsePipelineStatus(input).pipelines[0]!.logUrl).toBe("http://x/$(id)");

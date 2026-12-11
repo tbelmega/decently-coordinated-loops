@@ -20,9 +20,9 @@ export interface PipelineRun {
   sha: string;
   /** Red runs: the phase that failed, `[a-z0-9-]{1,40}`. */
   failedPhase?: string;
-  /** Red runs: one line describing the failure. */
+  /** Red runs (required): one line describing the failure. */
   summary?: string;
-  /** Red runs: an http(s) URL of the failing run's log. */
+  /** Red runs (required): an http(s) URL of the failing run's log. */
   logUrl?: string;
   /** Who has said they are fixing the run, if anyone. */
   claimedBy?: string;
@@ -71,6 +71,11 @@ function parseRun(raw: unknown, label: string): PipelineRun {
     run.failedPhase = raw.failedPhase;
   } else if (raw.failedPhase !== undefined) {
     throw new Error(`${label}.failedPhase belongs to red runs only`);
+  }
+  if (state === "red") {
+    // The fixing agent needs both to classify the failure.
+    if (raw.summary === undefined) throw new Error(`${label}.summary is required for a red run`);
+    if (raw.logUrl === undefined) throw new Error(`${label}.logUrl is required for a red run`);
   }
   if (raw.summary !== undefined) run.summary = oneLine(raw.summary, `${label}.summary`, 300);
   if (raw.logUrl !== undefined) {

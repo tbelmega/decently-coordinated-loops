@@ -93,7 +93,7 @@ import { buildUniverse } from "./readiness.ts";
 import { expandHome } from "./registration.ts";
 import { insertActiveRow, replaceActiveRow } from "./render.ts";
 import type { PipelineConfig, PipelineSlackConfig } from "./pipeline/pipeline-config.ts";
-import { parsePipelineStatus } from "./pipeline/pipeline-contract.ts";
+import { parsePipelineStatus, type PipelineStatus } from "./pipeline/pipeline-contract.ts";
 import { gitContains } from "./pipeline/pipeline-git.ts";
 import {
   claimCommandText,
@@ -1236,26 +1236,48 @@ class Tick {
     const now = this.deps.now();
     const last = this.lastChecks()[project] ?? null;
     if (watchDue({ ...emptyWatchState(), checkedAt: last }, block.everyMinutes, now)) {
+      // Another project's write may have fetched a pause or a changed block for this one.
+      if (!this.freshAllowed(project, block)) return;
       const shell = this.deps.pipelineShell ?? loginShell;
       const result = shell(block.statusCommand, block.timeoutSeconds * 1000);
       this.recordCheck(project);
+      let status: PipelineStatus | null = null;
       if (result.status !== 0) {
         this.deps.out(`WARN pipeline ${project}: the status command ${result.status === null ? "timed out or did not start" : `exited ${result.status}`}${firstLine(result.stderr) ? `: ${firstLine(result.stderr)}` : ""}`);
       } else {
-        this.recordStatus(project, block, statePath, result.stdout);
+        try {
+          status = parsePipelineStatus(result.stdout);
+        } catch (error) {
+          this.deps.out(`WARN pipeline ${project}: ${(error as Error).message}`);
+        }
       }
+      // Without a usable status the board is still observed, so a merged or blocked item gets
+      // its post; nothing is filed or dropped.
+      this.recordStatus(project, block, statePath, status ?? { version: 1, pipelines: [] });
     }
     if (block.slack) this.postPending(project, block.slack, statePath);
   }
 
-  private recordStatus(project: string, block: PipelineConfig, statePath: string, stdout: string): void {
-    let status;
-    try {
-      status = parsePipelineStatus(stdout);
-    } catch (error) {
-      this.deps.out(`WARN pipeline ${project}: ${(error as Error).message}`);
-      return;
+  /** watchAllowed against a fresh fetch of the data repo (which also brings the checkout up to
+   * date), for decisions taken outside a write: before running a command or posting. */
+  private freshAllowed(project: string, expected: PipelineConfig | PipelineSlackConfig): boolean {
+    let allowed = false;
+    const outcome = this.write(
+      (read) => {
+        allowed = this.watchAllowed(project, expected, read);
+        return null;
+      },
+      () => [],
+      false,
+    );
+    if (outcome.status !== "nothing") {
+      this.report(outcome, `pipeline ${project} check`);
+      return false;
     }
+    return allowed;
+  }
+
+  private recordStatus(project: string, block: PipelineConfig, statePath: string, status: PipelineStatus): void {
     const contains = (ancestor: string, descendant: string): boolean | null =>
       this.deps.pipelineContains ? this.deps.pipelineContains(project, ancestor, descendant) : this.repoContains(project, ancestor, descendant);
     let plan: WatchPlan | null = null;
@@ -1360,7 +1382,8 @@ class Tick {
       this.deps.out(`WARN pipeline ${project}: ${statePath} unreadable: ${(error as Error).message}`);
       return;
     }
-    if (!this.watchAllowed(project, slack)) return;
+    if (!state.events.some((event) => event.status === "pending")) return;
+    if (!this.freshAllowed(project, slack)) return;
     const post = this.deps.pipelinePost ?? postWithCli;
     const delivered: string[] = [];
     for (const event of state.events) {

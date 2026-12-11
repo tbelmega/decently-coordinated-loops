@@ -1867,6 +1867,66 @@ describe("pipeline watch", () => {
     expect(calls.posts).toEqual([]);
   }, PIPELINE_TICK_TIMEOUT_MS);
 
+  test("a pause published while a failing status command runs stops a pending post", () => {
+    const b = board({}, {}, { loops: pipeline() });
+    let now = new Date(Date.now() + LATER);
+    const first = fakes(() => redStatus, { postFails: true });
+    expect(runTick(b.deps({ ...first.overrides, now: () => now }), { host: HOST, init: true })).toBe(0);
+    expect(JSON.parse(b.read(`pipeline/${HOUSEHOLD}.json`)).events[0].status).toBe("pending");
+    now = new Date(now.getTime() + 11 * 60_000);
+    const second = fakes(() => redStatus);
+    second.overrides.pipelineShell = (command) => {
+      second.calls.shell.push(command);
+      b.push((session) => writeFileSync(join(session, CONTROL_FILE), controlText({ ...defaultControl(), pausedProjects: [HOUSEHOLD] })), "Pause the project");
+      return { status: 1, stdout: "", stderr: "down" };
+    };
+    expect(runTick(b.deps({ ...second.overrides, now: () => now }), { host: HOST })).toBe(0);
+    expect(second.calls.posts).toEqual([]);
+  }, PIPELINE_TICK_TIMEOUT_MS);
+
+  test("an item merged while the status command fails still gets its merged post", () => {
+    const b = board({}, {}, { loops: pipeline(), worker: { kinds: ["verify"] } });
+    let now = new Date(Date.now() + LATER);
+    const first = fakes(() => redStatus);
+    expect(runTick(b.deps({ ...first.overrides, now: () => now }), { host: HOST, init: true })).toBe(0);
+    b.push((session) => {
+      const path = join(session, `items/${SLUG}.md`);
+      writeFileSync(path, readFileSync(path, "utf8").replace("state: idea", "state: merged"));
+    }, "Merge the fix");
+    now = new Date(now.getTime() + 11 * 60_000);
+    const down = fakes(() => redStatus);
+    down.overrides.pipelineShell = (command) => {
+      down.calls.shell.push(command);
+      return { status: 1, stdout: "", stderr: "down" };
+    };
+    expect(runTick(b.deps({ ...down.overrides, now: () => now }), { host: HOST })).toBe(0);
+    expect(down.calls.posts.map((p) => p.marker)).toEqual([`pipeline-watch ${SLUG} merged`]);
+  }, PIPELINE_TICK_TIMEOUT_MS);
+
+  test("a disable published during one project's status command keeps the next project's command from running", () => {
+    const both = {
+      pipeline: {
+        [HOUSEHOLD]: { statusCommand: "ci-status" },
+        [DAYBOOK]: { statusCommand: "ci-status-daybook" },
+      },
+    };
+    const b = board({}, {}, { loops: both });
+    const { calls, overrides } = fakes(() => greenStatus);
+    const shell = overrides.pipelineShell!;
+    overrides.pipelineShell = (command, timeout) => {
+      if (command === "ci-status") {
+        b.push((session) => {
+          const loops = JSON.parse(readFileSync(join(session, "loops.json"), "utf8"));
+          loops.pipeline[DAYBOOK].enabled = false;
+          writeFileSync(join(session, "loops.json"), `${JSON.stringify(loops, null, 2)}\n`);
+        }, "Disable the daybook watch");
+      }
+      return shell(command, timeout);
+    };
+    expect(runTick(b.deps(overrides), { host: HOST, init: true })).toBe(0);
+    expect(calls.shell).toEqual(["ci-status"]);
+  }, PIPELINE_TICK_TIMEOUT_MS);
+
   test("the next tick within everyMinutes runs no command; a due one files nothing new for the same run", () => {
     const b = board({}, {}, { loops: pipeline() });
     const { calls, overrides } = fakes(() => redStatus);
