@@ -4,6 +4,7 @@ import {isReviewerId, reviewerIds, type ReviewerId} from "./review/reviewers.ts"
 import { validateDispatchConfig, type DispatchConfig } from "./dispatch-config.ts";
 import { validateTrackers, type TrackerConfig } from "./tracker/tracker-config.ts";
 import { validateHuntConfig, type HuntConfig } from "./hunt/hunt-config.ts";
+import { validatePipelineConfig, type PipelineConfig } from "./pipeline/pipeline-config.ts";
 
 /** Where a project's lifecycle ends. `deploy` keeps the full tail
  * (`tested -> delivered -> accepted`): the owner releases the change and accepts it, and
@@ -413,6 +414,11 @@ export interface LoopsConfig {
   /** Why the `hunt` section was refused. Only the hunt tool and the dispatch program's hunt
    * kind fail on it, so a malformed hunt block never stops sync, check or other dispatch. */
   huntError?: string;
+  /** Pipeline watch per project (pipeline/pipeline-config.ts). Absent means no project is watched. */
+  pipeline?: Record<string, PipelineConfig>;
+  /** Why the `pipeline` section was refused. Only the dispatch program's pipeline watch reports
+   * it, so a malformed block never stops sync, check or the rest of dispatch. */
+  pipelineError?: string;
   /** Global limit for agent instruction files; see `resolveAgentsDocLimit`. */
   agentsDoc?: AgentsDocConfig;
   /** Why an `agentsDoc` block (global or per project) was refused. Only `agents-length`
@@ -756,6 +762,14 @@ export function loadConfig(root: string): LoopsConfig {
     } catch (error) {
       config.huntError = (error as Error).message;
       delete config.hunt;
+    }
+  }
+  const rawPipeline = (raw as { pipeline?: unknown }).pipeline;
+  if (rawPipeline !== undefined) {
+    try {
+      config.pipeline = validatePipelineConfig(rawPipeline, Object.keys(config.projects));
+    } catch (error) {
+      config.pipelineError = (error as Error).message;
     }
   }
   if (rawDispatch !== undefined) {

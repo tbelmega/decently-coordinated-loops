@@ -224,6 +224,26 @@ follows loops-pickup → Dispatched item. Absent or `enabled: false`, it starts 
   paused, and its lane, worker route and project path unchanged; a later tick ends a hunt
   thread that has no work yet, and a hunt thread that stops working is dropped, never
   continued or parked.
+- **Pipeline watch** (optional, `loops.json → pipeline.<project>`): after the revival step
+  and before claiming, each tick runs the `statusCommand` of every enabled project whose
+  `everyMinutes` (default 10) have passed since its last check, through the control host's
+  login shell with `timeoutSeconds` (default 30), never for a paused or excluded project or a
+  paused dispatch. The command prints the status contract (`tools/pipeline/pipeline-contract.ts`,
+  version 1: per pipeline its latest run's `name`, `runId`, `branch`, `state`, `sha`, and for
+  a red run `failedPhase`, `summary`, `logUrl`, `claimedBy`); a failing command or invalid
+  output is one `WARN`. Nothing from that output is ever run. Each new red run (pipeline +
+  `runId`) that nobody else claimed becomes one item `<project>-pipeline-red-<pipeline>-<short sha>`
+  (`idea`, `autonomy: auto`, `spec: waived`), which the `build` kind picks up in the same
+  tick; a later red run of the same pipeline and failed phase only adds a line to that
+  item's log while it is open, another phase gets its own item. An item no agent has started
+  is dropped when a green run of its pipeline contains its red commit (ancestry in the
+  project's checkout on the control host). After filing, `claimCommand` runs once per new
+  item with `{pipeline}`, `{sha}`, `{run}` and `{item}` shell-quoted. With `slack`
+  (`channel` ID, `tokenFile`), each item gets one post when it is filed, merged and blocked:
+  recorded `pending` in `pipeline/<project>.json` first, then posted (the bot's own messages
+  are searched for the marker line first, so an uncertain post is not repeated), then
+  recorded `posted`; a failed post is retried next tick. What counts as low-risk is the
+  owner's `HOUSE-RULES.md → Pipeline watch`, which loops-pickup applies to these items.
 - **Snooze and revival.** When a dispatched item's run ends with the item in its claimed
   state or back in the one before the claim (a hold, such as a `verify` waiting for a
   deploy), cleanup writes `snoozed-until` = now + `dispatch.snoozeDays` (1 to 3650, default

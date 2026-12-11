@@ -117,3 +117,13 @@ to a history file, so it stays short enough to read every time.
      `dispatch` section with `enabled: true`. -->
 
 - TODO: none, or describe the control host and its timer.
+
+## Pipeline watch
+
+<!-- Only with a `loops.json → pipeline` block (loops-dispatch → Pipeline watch). Which red
+     pipeline runs an agent may fix unattended (for example: build and unit-test failures of
+     pipelines that deploy to a development environment, never production), and any standing
+     permission to post in the block's Slack channel. Without this section no pipeline
+     failure counts as low-risk, so every pipeline item is handed to the owner. -->
+
+- TODO: none, or state what counts as low-risk.

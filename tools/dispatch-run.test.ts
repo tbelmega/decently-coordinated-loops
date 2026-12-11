@@ -1785,3 +1785,123 @@ describe("remote workers", () => {
     expect(lines(b.out, "SKIP a ")).toEqual([`SKIP a kind=verify project=${HOUSEHOLD} reason=no worker: worker-a: no ${HOUSEHOLD} repo`]);
   });
 });
+
+describe("pipeline watch", () => {
+  const RED_SHA = "a".repeat(40);
+  const GREEN_SHA = "b".repeat(40);
+  const SLUG = `${HOUSEHOLD}-pipeline-red-web-aaaaaaa`;
+  const redStatus = JSON.stringify({
+    version: 1,
+    pipelines: [{ name: "web", runId: "7", branch: "main", state: "red", sha: RED_SHA, failedPhase: "prepare", summary: "unit tests failed", logUrl: "http://ci.example/runs/7/log" }],
+  });
+  const greenStatus = JSON.stringify({ version: 1, pipelines: [{ name: "web", runId: "8", branch: "main", state: "green", sha: GREEN_SHA }] });
+  const pipeline = (extra: Record<string, unknown> = {}) => ({
+    pipeline: { [HOUSEHOLD]: { statusCommand: "ci-status", claimCommand: "ci-claim {pipeline} {sha} {run} {item}", slack: { channel: "C0123456", tokenFile: "~/.bot" }, ...extra } },
+  });
+
+  interface Calls {
+    shell: string[];
+    posts: { text: string; marker: string; oldest: string }[];
+  }
+
+  function fakes(status: () => string, opts: { postFails?: boolean; found?: string[] } = {}): { calls: Calls; overrides: Partial<RunDeps> } {
+    const calls: Calls = { shell: [], posts: [] };
+    return {
+      calls,
+      overrides: {
+        pipelineShell: (command) => {
+          calls.shell.push(command);
+          return command === "ci-status" ? { status: 0, stdout: status(), stderr: "" } : { status: 0, stdout: "", stderr: "" };
+        },
+        pipelinePost: (_slack, text, marker, oldest) => {
+          if (opts.postFails) throw new Error("slack down");
+          if (opts.found?.includes(marker)) return "found";
+          calls.posts.push({ text, marker, oldest });
+          return "posted";
+        },
+        pipelineContains: (_project, ancestor, descendant) => ancestor === RED_SHA && descendant === GREEN_SHA,
+      },
+    };
+  }
+
+  test("a new red run files one item, claims the run, posts once, and the item is dispatched in the same tick", () => {
+    const b = board({}, {}, { loops: pipeline() });
+    const { calls, overrides } = fakes(() => redStatus);
+    expect(runTick(b.deps(overrides), { host: HOST, init: true })).toBe(0);
+    expect(b.out).toContain(`PIPELINE FILE ${SLUG} run=7`);
+    const item = b.item(SLUG);
+    expect([item.state, item.autonomy, item.project]).toEqual(["in-progress", "auto", HOUSEHOLD]);
+    expect(b.read("BOARD.md")).toContain(`](items/${SLUG}.md)`);
+    expect(calls.shell).toEqual(["ci-status", `ci-claim 'web' '${RED_SHA}' '7' '${SLUG}'`]);
+    expect(calls.posts.map((p) => p.marker)).toEqual([`pipeline-watch ${SLUG} filed`]);
+    const state = JSON.parse(b.read(`pipeline/${HOUSEHOLD}.json`));
+    expect(state.events.map((e: { status: string }) => e.status)).toEqual(["posted"]);
+    expect(readState(b.statePath)!.entries.map((e) => [e.slug, e.kind])).toEqual([[SLUG, "build"]]);
+    expect(b.commits()).toContain(`File ${SLUG} from the pipeline watch`);
+  });
+
+  test("the next tick within everyMinutes runs no command; a due one files nothing new for the same run", () => {
+    const b = board({}, {}, { loops: pipeline() });
+    const { calls, overrides } = fakes(() => redStatus);
+    let now = new Date(Date.now() + LATER);
+    const deps = () => b.deps({ ...overrides, now: () => now });
+    expect(runTick(deps(), { host: HOST, init: true })).toBe(0);
+    expect(runTick(deps(), { host: HOST })).toBe(0);
+    expect(calls.shell.filter((c) => c === "ci-status").length).toBe(1);
+    now = new Date(now.getTime() + 11 * 60_000);
+    expect(runTick(deps(), { host: HOST })).toBe(0);
+    expect(calls.shell.filter((c) => c === "ci-status").length).toBe(2);
+    expect(calls.posts.length).toBe(1);
+    expect(lines(b.out, "PIPELINE FILE").length).toBe(1);
+  });
+
+  test("a failed post stays pending and is retried; a post Slack already has is not repeated", () => {
+    const b = board({}, {}, { loops: pipeline({ everyMinutes: 1440 }) });
+    const failing = fakes(() => redStatus, { postFails: true });
+    expect(runTick(b.deps(failing.overrides), { host: HOST, init: true })).toBe(0);
+    expect(b.out.some((line) => line.startsWith(`WARN pipeline ${HOUSEHOLD}: slack`))).toBe(true);
+    expect(JSON.parse(b.read(`pipeline/${HOUSEHOLD}.json`)).events[0].status).toBe("pending");
+    const found = fakes(() => redStatus, { found: [`pipeline-watch ${SLUG} filed`] });
+    expect(runTick(b.deps(found.overrides), { host: HOST })).toBe(0);
+    expect(found.calls.posts).toEqual([]);
+    expect(found.calls.shell).toEqual([]);
+    expect(JSON.parse(b.read(`pipeline/${HOUSEHOLD}.json`)).events[0].status).toBe("posted");
+  });
+
+  test("an idle item is dropped when a green run contains its commit", () => {
+    const b = board({}, {}, { loops: pipeline(), worker: { kinds: ["verify"] } });
+    let status = redStatus;
+    const { overrides } = fakes(() => status);
+    let now = new Date(Date.now() + LATER);
+    const deps = () => b.deps({ ...overrides, now: () => now });
+    expect(runTick(deps(), { host: HOST, init: true })).toBe(0);
+    expect(b.item(SLUG).state).toBe("idea");
+    status = greenStatus;
+    now = new Date(now.getTime() + 11 * 60_000);
+    expect(runTick(deps(), { host: HOST })).toBe(0);
+    expect(b.out).toContain(`PIPELINE DROP ${SLUG} green=bbbbbbb`);
+    expect(b.item(SLUG).state).toBe("dropped");
+  });
+
+  test("a failing or invalid status command is one WARN and files nothing", () => {
+    const b = board({}, {}, { loops: pipeline() });
+    const { overrides } = fakes(() => "{not json");
+    expect(runTick(b.deps(overrides), { host: HOST, init: true })).toBe(0);
+    expect(lines(b.out, `WARN pipeline ${HOUSEHOLD}`)).toEqual([`WARN pipeline ${HOUSEHOLD}: the status output is not JSON`]);
+    expect(existsSync(join(b.clone, `pipeline/${HOUSEHOLD}.json`))).toBe(false);
+  });
+
+  test("a disabled block, a paused project, or no block runs no command", () => {
+    for (const loops of [pipeline({ enabled: false }), {}]) {
+      const b = board({}, {}, { loops });
+      const { calls, overrides } = fakes(() => redStatus);
+      expect(runTick(b.deps(overrides), { host: HOST, init: true })).toBe(0);
+      expect(calls.shell).toEqual([]);
+    }
+    const b = board({}, {}, { loops: pipeline() });
+    expect(runPause(b.deps(), { paused: true, project: HOUSEHOLD })).toBe(0);
+    const { calls, overrides } = fakes(() => redStatus);
+    expect(runTick(b.deps(overrides), { host: HOST, init: true })).toBe(0);
+    expect(calls.shell).toEqual([]);
+  });
+});

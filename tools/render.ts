@@ -46,6 +46,18 @@ export function replaceActiveRow(boardText: string, item: ItemFile): string {
   return lines.join("\n");
 }
 
+/** Adds an active row for a new item right under the table header, or replaces its row when
+ * the board already has one. `bun run sync` puts it in priority order later. */
+export function insertActiveRow(boardText: string, item: ItemFile): string {
+  if (boardText.includes(`](${item.path})`)) return replaceActiveRow(boardText, item);
+  const separator = ACTIVE_TABLE_HEADER.split("\n")[1]!;
+  const lines = boardText.split("\n");
+  const index = lines.indexOf(separator);
+  if (index === -1) return boardText;
+  lines.splice(index + 1, 0, activeRow(item));
+  return lines.join("\n");
+}
+
 /** Render BOARD.md text from parsed item files, normalized to the configured
  * priority order (see priority.ts), then most recent `updated`. Only items whose
  * state keeps them in items/ are rendered - for-delivery (tested/delivered) and

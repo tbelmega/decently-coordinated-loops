@@ -24,8 +24,10 @@
 //   fetched again and the item re-read, so a result published after the tick began wins.
 // - A claim is decided from a freshly planned board after every rejected push; cleanup
 //   writes check ownership on the state they are about to change.
+import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { activeClaimToken, applyItemEdit, readClaimFields, type ClaimFieldValues, type ItemEdit } from "./claim.ts";
 import { loadConfig, projectLifecycle, type LoopsConfig } from "./config.ts";
@@ -89,7 +91,23 @@ import { isOpen, parseOutbox } from "./outbox.ts";
 import { parseItemFileText } from "./parse.ts";
 import { buildUniverse } from "./readiness.ts";
 import { expandHome } from "./registration.ts";
-import { replaceActiveRow } from "./render.ts";
+import { insertActiveRow, replaceActiveRow } from "./render.ts";
+import type { PipelineConfig, PipelineSlackConfig } from "./pipeline/pipeline-config.ts";
+import { parsePipelineStatus } from "./pipeline/pipeline-contract.ts";
+import {
+  claimCommandText,
+  emptyWatchState,
+  eventMarker,
+  eventText,
+  parseWatchState,
+  planWatch,
+  watchDue,
+  watchStatePath,
+  watchStateText,
+  type ItemView,
+  type WatchPlan,
+  type WatchState,
+} from "./pipeline/pipeline-watch.ts";
 import { CANONICAL_STATES, type ItemFile } from "./types.ts";
 
 const LOCK_FILE = ".loops-sync.lock";
@@ -111,6 +129,49 @@ export interface RunDeps {
   token?(): string;
   beforePush?(attempt: number): void;
   home?: string;
+  /** Runs a pipeline status or claim command on the control host through its login shell
+   * (tests pass a fake). `status` is null when the command timed out or could not start. */
+  pipelineShell?(command: string, timeoutMs: number): ShellResult;
+  /** Posts one pipeline watch message unless the channel already has its marker; throws on
+   * failure (tests pass a fake). */
+  pipelinePost?(slack: PipelineSlackConfig, text: string, marker: string, oldest: string): "posted" | "found";
+  /** Whether `ancestor` is contained in `descendant` in the project's local repository; null
+   * when that cannot be told (tests pass a fake). */
+  pipelineContains?(project: string, ancestor: string, descendant: string): boolean | null;
+}
+
+export interface ShellResult {
+  status: number | null;
+  stdout: string;
+  stderr: string;
+}
+
+function loginShell(command: string, timeoutMs: number): ShellResult {
+  const result = spawnSync(process.env.SHELL || "/bin/sh", ["-lc", command], { encoding: "utf8", timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 });
+  return { status: result.error ? null : result.status, stdout: result.stdout ?? "", stderr: result.error ? result.error.message : (result.stderr ?? "") };
+}
+
+const PIPELINE_SLACK_CLI = fileURLToPath(new URL("./cli-pipeline-slack.ts", import.meta.url));
+
+function postWithCli(slack: PipelineSlackConfig, text: string, marker: string, oldest: string): "posted" | "found" {
+  const result = spawnSync(
+    process.execPath,
+    [PIPELINE_SLACK_CLI, "--channel", slack.channel, "--token-file", slack.tokenFile, "--marker", marker, "--oldest", oldest],
+    { input: text, encoding: "utf8", timeout: 60_000 },
+  );
+  const answer = (result.stdout ?? "").trim();
+  if (result.status === 0 && answer.startsWith("POSTED=")) return "posted";
+  if (result.status === 0 && answer.startsWith("FOUND=")) return "found";
+  throw new Error(((result.stderr ?? "").trim().split("\n")[0] || result.error?.message || `exit ${result.status}`).slice(0, 200));
+}
+
+/** A Slack timestamp a minute before `iso`, where a lookup for an uncertain post starts. */
+function slackOldest(iso: string): string {
+  return `${Math.max(0, Math.floor(Date.parse(iso) / 1000) - 60)}.000000`;
+}
+
+function firstLine(text: string): string {
+  return text.trim().split("\n")[0]?.slice(0, 200) ?? "";
 }
 
 export function defaultStatePath(root: string): string {
@@ -383,6 +444,33 @@ function buildContext(session: Session, workers: Workers, state: DispatchState, 
       return null;
     },
   };
+}
+
+const ITEM_FOLDERS = ["items", "for-delivery", "archive"] as const;
+
+function readWatchState(read: Reader, path: string): WatchState {
+  const text = read(path);
+  return text === null ? emptyWatchState() : parseWatchState(text);
+}
+
+function sameWatchState(a: WatchState, b: WatchState): boolean {
+  return JSON.stringify({ ...a, checkedAt: null }) === JSON.stringify({ ...b, checkedAt: null });
+}
+
+/** The pipeline watch's view of an item in the fetched tree, from any folder. */
+function itemView(read: Reader, slug: string): ItemView | null {
+  for (const folder of ITEM_FOLDERS) {
+    const path = `${folder}/${slug}.md`;
+    const text = read(path);
+    if (text === null) continue;
+    try {
+      const item = parseItemFileText(path, text);
+      return { state: item.state, started: activeClaimToken(text) !== null || (item.assignee !== undefined && item.assignee !== "-" && item.assignee !== "") };
+    } catch {
+      return { state: "unknown", started: true };
+    }
+  }
+  return null;
 }
 
 function itemPath(slug: string): string {
@@ -1086,6 +1174,199 @@ class Tick {
     }
   }
 
+  /** The pipeline watch: for each due, enabled and unpaused project under `loops.json →
+   * pipeline`, run its status command, file or update fix items, then claim the new runs and
+   * post pending Slack events. Every failure is a WARN; none stops the tick. */
+  watchPipelines(): void {
+    if (!this.reload()) return;
+    const config = this.session.config;
+    if (config.pipelineError) {
+      this.deps.out(`WARN pipeline: loops.json pipeline section refused: ${config.pipelineError}`);
+      return;
+    }
+    if (!config.pipeline) return;
+    let control: DispatchControl;
+    try {
+      control = readControl(this.deps.root);
+    } catch (error) {
+      this.deps.out(`WARN pipeline: ${CONTROL_FILE} unreadable: ${(error as Error).message}`);
+      return;
+    }
+    if (control.paused) return;
+    for (const [project, block] of Object.entries(config.pipeline)) {
+      if (this.stopReason) return;
+      if (!block.enabled || this.dispatch.excludeProjects.includes(project) || control.pausedProjects.includes(project)) continue;
+      try {
+        this.watchProject(project, block);
+      } catch (error) {
+        if (error instanceof LockLost) throw error;
+        this.deps.out(`WARN pipeline ${project}: ${(error as Error).message}`);
+      }
+    }
+  }
+
+  private checksPath(): string {
+    return join(dirname(this.deps.statePath), "pipeline-checks.json");
+  }
+
+  /** Last check per project, kept beside the dispatch state so a quiet check commits nothing. */
+  private lastChecks(): Record<string, string> {
+    try {
+      const raw: unknown = JSON.parse(readFileSync(this.checksPath(), "utf8"));
+      return typeof raw === "object" && raw !== null && !Array.isArray(raw) ? (raw as Record<string, string>) : {};
+    } catch {
+      return {};
+    }
+  }
+
+  private recordCheck(project: string): void {
+    const checks = { ...this.lastChecks(), [project]: this.deps.now().toISOString() };
+    mkdirSync(dirname(this.checksPath()), { recursive: true });
+    writeFileSync(this.checksPath(), `${JSON.stringify(checks, null, 2)}\n`);
+  }
+
+  private watchProject(project: string, block: PipelineConfig): void {
+    const statePath = watchStatePath(project);
+    const now = this.deps.now();
+    const last = this.lastChecks()[project] ?? null;
+    if (watchDue({ ...emptyWatchState(), checkedAt: last }, block.everyMinutes, now)) {
+      const shell = this.deps.pipelineShell ?? loginShell;
+      const result = shell(block.statusCommand, block.timeoutSeconds * 1000);
+      this.recordCheck(project);
+      if (result.status !== 0) {
+        this.deps.out(`WARN pipeline ${project}: the status command ${result.status === null ? "timed out or did not start" : `exited ${result.status}`}${firstLine(result.stderr) ? `: ${firstLine(result.stderr)}` : ""}`);
+      } else {
+        this.recordStatus(project, block, statePath, result.stdout);
+      }
+    }
+    if (block.slack) this.postPending(project, block.slack, statePath);
+  }
+
+  private recordStatus(project: string, block: PipelineConfig, statePath: string, stdout: string): void {
+    let status;
+    try {
+      status = parsePipelineStatus(stdout);
+    } catch (error) {
+      this.deps.out(`WARN pipeline ${project}: ${(error as Error).message}`);
+      return;
+    }
+    const contains = (ancestor: string, descendant: string): boolean | null =>
+      this.deps.pipelineContains ? this.deps.pipelineContains(project, ancestor, descendant) : this.repoContains(project, ancestor, descendant);
+    let plan: WatchPlan | null = null;
+    const outcome = this.write(
+      (read) => {
+        plan = null;
+        const previous = readWatchState(read, statePath);
+        const today = this.today();
+        const next = planWatch({
+          project,
+          status,
+          state: previous,
+          now: this.deps.now(),
+          today,
+          item: (slug) => itemView(read, slug),
+          slugTaken: (slug) => ITEM_FOLDERS.some((folder) => read(`${folder}/${slug}.md`) !== null),
+          contains,
+          slack: block.slack !== undefined,
+        });
+        const unchanged = !next.file.length && !next.change.length && sameWatchState(previous, next.state);
+        if (unchanged) return null;
+        plan = next;
+        const files: Record<string, string> = { [statePath]: watchStateText(next.state) };
+        let board = read("BOARD.md");
+        for (const filed of next.file) {
+          const path = itemPath(filed.slug);
+          files[path] = filed.text;
+          if (board !== null) board = insertActiveRow(board, parseItemFileText(path, filed.text));
+        }
+        for (const change of next.change) {
+          const path = itemPath(change.slug);
+          const text = files[path] ?? read(path);
+          if (text === null) continue;
+          const fields: ClaimFieldValues = change.drop
+            ? { state: "dropped", nextActor: "agent", awaiting: null, nextStep: "None - dropped by the pipeline watch: a later green run contains the red commit", updated: today }
+            : { updated: today };
+          const edited = applyItemEdit(path, text, { fields, log: change.log }, projectLifecycle(this.session.config, project));
+          files[path] = edited;
+          if (board !== null) board = replaceActiveRow(board, parseItemFileText(path, edited));
+        }
+        if (board !== null) files["BOARD.md"] = board;
+        const message = next.file.length
+          ? `File ${next.file.map((f) => f.slug).join(", ")} from the pipeline watch`
+          : next.change.some((c) => c.drop)
+            ? `Drop ${next.change.filter((c) => c.drop).map((c) => c.slug).join(", ")}: its pipeline is green again`
+            : `Record the ${project} pipeline watch`;
+        return { files, message };
+      },
+      () => [],
+      false,
+    );
+    const done = plan as WatchPlan | null;
+    if (outcome.status !== "pushed" || done === null) {
+      if (outcome.status !== "nothing") this.report(outcome, `pipeline ${project}`);
+      return;
+    }
+    for (const note of done.notes) this.deps.out(`PIPELINE ${note}`);
+    if (!block.claimCommand) return;
+    const shell = this.deps.pipelineShell ?? loginShell;
+    for (const filed of done.file) {
+      const command = claimCommandText(block.claimCommand, { pipeline: filed.run.name, sha: filed.run.sha, run: filed.run.runId, item: filed.slug });
+      const result = shell(command, block.timeoutSeconds * 1000);
+      if (result.status !== 0) {
+        this.deps.out(`WARN pipeline ${project}: claiming run ${filed.run.runId} for ${filed.slug} failed${firstLine(result.stderr) ? `: ${firstLine(result.stderr)}` : ""}`);
+      }
+    }
+  }
+
+  private repoContains(project: string, ancestor: string, descendant: string): boolean | null {
+    const repo = localRepo(this.session.config, project, this.deps.home);
+    if (!repo || !existsSync(repo)) return null;
+    const result = spawnSync("git", ["-C", repo, "merge-base", "--is-ancestor", ancestor, descendant], { encoding: "utf8", timeout: 30_000 });
+    return result.status === 0 ? true : result.status === 1 ? false : null;
+  }
+
+  /** Posts every pending event, then records the delivered ones as posted. An event whose post
+   * may have reached Slack before the record failed is found again by its marker next time. */
+  private postPending(project: string, slack: PipelineSlackConfig, statePath: string): void {
+    let state: WatchState;
+    try {
+      const text = existsSync(join(this.deps.root, statePath)) ? readFileSync(join(this.deps.root, statePath), "utf8") : null;
+      state = text === null ? emptyWatchState() : parseWatchState(text);
+    } catch (error) {
+      this.deps.out(`WARN pipeline ${project}: ${statePath} unreadable: ${(error as Error).message}`);
+      return;
+    }
+    const post = this.deps.pipelinePost ?? postWithCli;
+    const delivered: string[] = [];
+    for (const event of state.events) {
+      if (event.status !== "pending") continue;
+      const open = state.open.find((entry) => entry.slug === event.slug);
+      try {
+        post(slack, eventText(project, event, open), eventMarker(event), slackOldest(event.since));
+        delivered.push(eventMarker(event));
+      } catch (error) {
+        this.deps.out(`WARN pipeline ${project}: slack ${event.event} for ${event.slug}: ${(error as Error).message}`);
+      }
+    }
+    if (!delivered.length) return;
+    const outcome = this.write(
+      (read) => {
+        const fresh = readWatchState(read, statePath);
+        let changed = false;
+        const events = fresh.events.map((event) => {
+          if (event.status !== "pending" || !delivered.includes(eventMarker(event))) return event;
+          changed = true;
+          return { ...event, status: "posted" as const };
+        });
+        if (!changed) return null;
+        return { files: { [statePath]: watchStateText({ ...fresh, events }) }, message: `Record the ${project} pipeline watch posts` };
+      },
+      () => [],
+      false,
+    );
+    if (outcome.status !== "pushed" && outcome.status !== "nothing") this.report(outcome, `pipeline ${project} posts`);
+  }
+
   pauseFor(note: string): void {
     const outcome = writeControl(this.deps.root, (control) => ({ ...control, paused: true, note }), "Pause central dispatch", this.writeOptions());
     this.report(outcome, "pause");
@@ -1533,6 +1814,7 @@ export function runTick(deps: RunDeps, opts: { host?: string; init?: boolean }):
       if (tick.stopped && tick.code !== 0) break;
     }
     if (!tick.stopped) tick.revive();
+    if (!tick.stopped) tick.watchPipelines();
     if (!tick.stopped) for (const probed of tick.workers.all()) deps.out(lines(probed, state));
     let started = 0;
     while (!tick.stopped) {
