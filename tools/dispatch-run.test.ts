@@ -1927,6 +1927,68 @@ describe("pipeline watch", () => {
     expect(calls.shell).toEqual(["ci-status"]);
   }, PIPELINE_TICK_TIMEOUT_MS);
 
+  test("a pause published during the first claim stops the second claim", () => {
+    const twoRed = JSON.stringify({
+      version: 1,
+      pipelines: [
+        { name: "web", runId: "7", branch: "main", state: "red", sha: RED_SHA, failedPhase: "prepare", summary: "unit tests failed", logUrl: "http://ci.example/runs/7/log" },
+        { name: "api", runId: "9", branch: "main", state: "red", sha: GREEN_SHA, failedPhase: "prepare", summary: "build failed", logUrl: "http://ci.example/runs/9/log" },
+      ],
+    });
+    const b = board({}, {}, { loops: pipeline({ slack: undefined }), worker: { kinds: ["verify"] } });
+    const { calls, overrides } = fakes(() => twoRed);
+    const shell = overrides.pipelineShell!;
+    overrides.pipelineShell = (command, timeout) => {
+      if (command.startsWith("ci-claim") && calls.shell.filter((c) => c.startsWith("ci-claim")).length === 0) {
+        b.push((session) => writeFileSync(join(session, CONTROL_FILE), controlText({ ...defaultControl(), pausedProjects: [HOUSEHOLD] })), "Pause the project");
+      }
+      return shell(command, timeout);
+    };
+    expect(runTick(b.deps(overrides), { host: HOST, init: true })).toBe(0);
+    expect(calls.shell.filter((c) => c.startsWith("ci-claim")).length).toBe(1);
+  }, PIPELINE_TICK_TIMEOUT_MS);
+
+  test("a pause published during the first post stops the second post", () => {
+    const b = board({}, {}, { loops: pipeline({ everyMinutes: 1440 }), worker: { kinds: ["verify"] } });
+    const twoRed = JSON.stringify({
+      version: 1,
+      pipelines: [
+        { name: "web", runId: "7", branch: "main", state: "red", sha: RED_SHA, failedPhase: "prepare", summary: "unit tests failed", logUrl: "http://ci.example/runs/7/log" },
+        { name: "api", runId: "9", branch: "main", state: "red", sha: GREEN_SHA, failedPhase: "prepare", summary: "build failed", logUrl: "http://ci.example/runs/9/log" },
+      ],
+    });
+    const { calls, overrides } = fakes(() => twoRed);
+    const post = overrides.pipelinePost!;
+    overrides.pipelinePost = (slack, text, marker, oldest) => {
+      if (calls.posts.length === 0) {
+        b.push((session) => writeFileSync(join(session, CONTROL_FILE), controlText({ ...defaultControl(), pausedProjects: [HOUSEHOLD] })), "Pause the project");
+      }
+      return post(slack, text, marker, oldest);
+    };
+    expect(runTick(b.deps(overrides), { host: HOST, init: true })).toBe(0);
+    expect(calls.posts.length).toBe(1);
+  }, PIPELINE_TICK_TIMEOUT_MS);
+
+  test("a replaced status command during a failing check stops a pending post, though Slack is unchanged", () => {
+    const b = board({}, {}, { loops: pipeline() });
+    let now = new Date(Date.now() + LATER);
+    const first = fakes(() => redStatus, { postFails: true });
+    expect(runTick(b.deps({ ...first.overrides, now: () => now }), { host: HOST, init: true })).toBe(0);
+    now = new Date(now.getTime() + 11 * 60_000);
+    const second = fakes(() => redStatus);
+    second.overrides.pipelineShell = (command) => {
+      second.calls.shell.push(command);
+      b.push((session) => {
+        const loops = JSON.parse(readFileSync(join(session, "loops.json"), "utf8"));
+        loops.pipeline[HOUSEHOLD].statusCommand = "ci-status-v2";
+        writeFileSync(join(session, "loops.json"), `${JSON.stringify(loops, null, 2)}\n`);
+      }, "Replace the status command");
+      return { status: 1, stdout: "", stderr: "down" };
+    };
+    expect(runTick(b.deps({ ...second.overrides, now: () => now }), { host: HOST })).toBe(0);
+    expect(second.calls.posts).toEqual([]);
+  }, PIPELINE_TICK_TIMEOUT_MS);
+
   test("the next tick within everyMinutes runs no command; a due one files nothing new for the same run", () => {
     const b = board({}, {}, { loops: pipeline() });
     const { calls, overrides } = fakes(() => redStatus);

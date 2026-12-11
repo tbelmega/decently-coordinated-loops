@@ -238,8 +238,10 @@ follows loops-pickup → Dispatched item. Absent or `enabled: false`, it starts 
   item's log while it is open, another phase gets its own item. An item no agent has started
   is dropped when a green run of its pipeline contains every red commit it stands for
   (ancestry in the project's checkout on the control host, fetching `origin` when a commit
-  is missing; when that fails nothing is dropped). A pause, exclusion or changed block
-  published while the command runs stops the watch before it writes, claims or posts. Its
+  is missing; when that fails nothing is dropped). Before every external action (the status
+  command, each claim command, each post) the tick fetches the data repo again and goes on
+  only while the project is unpaused, not excluded, and its whole `pipeline` block unchanged;
+  its writes check the same on the tree they fetched. Its
   commits end in `(pipeline watch)` and start no quiet period. After filing, `claimCommand` runs once per new
   item with `{pipeline}`, `{sha}`, `{run}` and `{item}` shell-quoted. With `slack`
   (`channel` ID, `tokenFile`), each item gets one post when it is filed, merged and blocked:

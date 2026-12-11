@@ -1255,12 +1255,14 @@ class Tick {
       // its post; nothing is filed or dropped.
       this.recordStatus(project, block, statePath, status ?? { version: 1, pipelines: [] });
     }
-    if (block.slack) this.postPending(project, block.slack, statePath);
+    if (block.slack) this.postPending(project, block, statePath);
   }
 
-  /** watchAllowed against a fresh fetch of the data repo (which also brings the checkout up to
-   * date), for decisions taken outside a write: before running a command or posting. */
-  private freshAllowed(project: string, expected: PipelineConfig | PipelineSlackConfig): boolean {
+  /** The pipeline watch's one authorization rule: every external action (a status command, each
+   * claim command, each Slack post) is preceded by this check, against a fetch made right before
+   * it (which also brings the checkout up to date), of the complete block the action came from.
+   * An action already running cannot be stopped; the next one sees what was published meanwhile. */
+  private freshAllowed(project: string, expected: PipelineConfig): boolean {
     let allowed = false;
     const outcome = this.write(
       (read) => {
@@ -1336,9 +1338,10 @@ class Tick {
       return;
     }
     for (const note of done.notes) this.deps.out(`PIPELINE ${note}`);
-    if (!block.claimCommand || !this.watchAllowed(project, block)) return;
+    if (!block.claimCommand) return;
     const shell = this.deps.pipelineShell ?? loginShell;
     for (const filed of done.file) {
+      if (!this.freshAllowed(project, block)) return;
       const command = claimCommandText(block.claimCommand, { pipeline: filed.run.name, sha: filed.run.sha, run: filed.run.runId, item: filed.slug });
       const result = shell(command, block.timeoutSeconds * 1000);
       if (result.status !== 0) {
@@ -1347,10 +1350,10 @@ class Tick {
     }
   }
 
-  /** Whether the watch may still act for `project` with the configuration it started from:
+  /** Whether the watch may still act for `project` with the complete block it started from:
    * against the tree a write fetched (`read`) when given, else the checkout. A pause, an
    * exclusion, or a changed or removed pipeline block published meanwhile stops it. */
-  private watchAllowed(project: string, expected: PipelineConfig | PipelineSlackConfig, read?: Reader): boolean {
+  private watchAllowed(project: string, expected: PipelineConfig, read?: Reader): boolean {
     if (read && !checkoutCurrent(this.deps.root, read, ["loops.json", CONTROL_FILE])) return false;
     if (!this.reload()) return false;
     let control: DispatchControl;
@@ -1361,8 +1364,7 @@ class Tick {
     }
     const block = this.session.config.pipeline?.[project];
     if (!block || !block.enabled || control.paused || control.pausedProjects.includes(project) || this.dispatch.excludeProjects.includes(project)) return false;
-    const current = "statusCommand" in expected ? block : block.slack;
-    return JSON.stringify(current) === JSON.stringify(expected);
+    return JSON.stringify(block) === JSON.stringify(expected);
   }
 
   private repoContains(project: string, ancestor: string, descendant: string): boolean | null {
@@ -1373,7 +1375,9 @@ class Tick {
 
   /** Posts every pending event, then records the delivered ones as posted. An event whose post
    * may have reached Slack before the record failed is found again by its marker next time. */
-  private postPending(project: string, slack: PipelineSlackConfig, statePath: string): void {
+  private postPending(project: string, block: PipelineConfig, statePath: string): void {
+    const slack = block.slack;
+    if (!slack) return;
     let state: WatchState;
     try {
       const text = existsSync(join(this.deps.root, statePath)) ? readFileSync(join(this.deps.root, statePath), "utf8") : null;
@@ -1382,12 +1386,11 @@ class Tick {
       this.deps.out(`WARN pipeline ${project}: ${statePath} unreadable: ${(error as Error).message}`);
       return;
     }
-    if (!state.events.some((event) => event.status === "pending")) return;
-    if (!this.freshAllowed(project, slack)) return;
     const post = this.deps.pipelinePost ?? postWithCli;
     const delivered: string[] = [];
     for (const event of state.events) {
       if (event.status !== "pending") continue;
+      if (!this.freshAllowed(project, block)) break;
       const open = state.open.find((entry) => entry.slug === event.slug);
       try {
         post(slack, eventText(project, event, open), eventMarker(event), slackOldest(event.since));
@@ -1407,7 +1410,7 @@ class Tick {
           return { ...event, status: "posted" as const };
         });
         if (!changed) return null;
-        if (!this.watchAllowed(project, slack, read)) return null;
+        if (!this.watchAllowed(project, block, read)) return null;
         return { files: { [statePath]: watchStateText({ ...fresh, events }) }, message: `Record ${project} pipeline posts${PIPELINE_SUBJECT_SUFFIX}` };
       },
       () => [],
