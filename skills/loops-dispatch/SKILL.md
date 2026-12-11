@@ -236,8 +236,11 @@ follows loops-pickup → Dispatched item. Absent or `enabled: false`, it starts 
   (`idea`, `autonomy: auto`, `spec: waived`), which the `build` kind picks up in the same
   tick; a later red run of the same pipeline and failed phase only adds a line to that
   item's log while it is open, another phase gets its own item. An item no agent has started
-  is dropped when a green run of its pipeline contains its red commit (ancestry in the
-  project's checkout on the control host). After filing, `claimCommand` runs once per new
+  is dropped when a green run of its pipeline contains every red commit it stands for
+  (ancestry in the project's checkout on the control host, fetching `origin` when a commit
+  is missing; when that fails nothing is dropped). A pause, exclusion or changed block
+  published while the command runs stops the watch before it writes, claims or posts. Its
+  commits end in `(pipeline watch)` and start no quiet period. After filing, `claimCommand` runs once per new
   item with `{pipeline}`, `{sha}`, `{run}` and `{item}` shell-quoted. With `slack`
   (`channel` ID, `tokenFile`), each item gets one post when it is filed, merged and blocked:
   recorded `pending` in `pipeline/<project>.json` first, then posted (the bot's own messages

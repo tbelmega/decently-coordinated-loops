@@ -8,7 +8,7 @@ import { t3Starter } from "./dispatch-t3.ts";
 import { runPause, runPlan, runStatus, runTick, type RunDeps } from "./dispatch-run.ts";
 import { remoteRunner, type Remote } from "./dispatch-remote.ts";
 import { processStartTime } from "./lock.ts";
-import { readState } from "./dispatch-state.ts";
+import { CONTROL_FILE, controlText, defaultControl, readState } from "./dispatch-state.ts";
 import { emptyHuntState } from "./hunt/hunt-state.ts";
 import { parseItemFileText } from "./parse.ts";
 import { renderBoardMd } from "./render.ts";
@@ -1786,6 +1786,9 @@ describe("remote workers", () => {
   });
 });
 
+/** Several full ticks per test: under a loaded full suite they need more than bun's 5 s default. */
+const PIPELINE_TICK_TIMEOUT_MS = 20_000;
+
 describe("pipeline watch", () => {
   const RED_SHA = "a".repeat(40);
   const GREEN_SHA = "b".repeat(40);
@@ -1837,8 +1840,32 @@ describe("pipeline watch", () => {
     const state = JSON.parse(b.read(`pipeline/${HOUSEHOLD}.json`));
     expect(state.events.map((e: { status: string }) => e.status)).toEqual(["posted"]);
     expect(readState(b.statePath)!.entries.map((e) => [e.slug, e.kind])).toEqual([[SLUG, "build"]]);
-    expect(b.commits()).toContain(`File ${SLUG} from the pipeline watch`);
-  });
+    expect(b.commits()).toContain(`File ${SLUG} (pipeline watch)`);
+  }, PIPELINE_TICK_TIMEOUT_MS);
+
+  test("a filed item is not held by the quiet period, at the real commit time", () => {
+    const b = board({}, {}, { loops: pipeline() });
+    const { overrides } = fakes(() => redStatus);
+    expect(runTick(b.deps({ ...overrides, now: () => new Date() }), { host: HOST, init: true })).toBe(0);
+    expect(readState(b.statePath)!.entries.map((e) => [e.slug, e.kind])).toEqual([[SLUG, "build"]]);
+  }, PIPELINE_TICK_TIMEOUT_MS);
+
+  test("a pause published while the status command runs stops the watch before it writes, claims or posts", () => {
+    const b = board({}, {}, { loops: pipeline() });
+    const { calls, overrides } = fakes(() => redStatus);
+    const shell = overrides.pipelineShell!;
+    overrides.pipelineShell = (command, timeout) => {
+      if (command === "ci-status") {
+        b.push((session) => writeFileSync(join(session, CONTROL_FILE), controlText({ ...defaultControl(), pausedProjects: [HOUSEHOLD] })), "Pause the project");
+      }
+      return shell(command, timeout);
+    };
+    expect(runTick(b.deps(overrides), { host: HOST, init: true })).toBe(0);
+    expect(existsSync(join(b.clone, `items/${SLUG}.md`))).toBe(false);
+    expect(existsSync(join(b.clone, `pipeline/${HOUSEHOLD}.json`))).toBe(false);
+    expect(calls.shell).toEqual(["ci-status"]);
+    expect(calls.posts).toEqual([]);
+  }, PIPELINE_TICK_TIMEOUT_MS);
 
   test("the next tick within everyMinutes runs no command; a due one files nothing new for the same run", () => {
     const b = board({}, {}, { loops: pipeline() });
@@ -1853,7 +1880,7 @@ describe("pipeline watch", () => {
     expect(calls.shell.filter((c) => c === "ci-status").length).toBe(2);
     expect(calls.posts.length).toBe(1);
     expect(lines(b.out, "PIPELINE FILE").length).toBe(1);
-  });
+  }, PIPELINE_TICK_TIMEOUT_MS);
 
   test("a failed post stays pending and is retried; a post Slack already has is not repeated", () => {
     const b = board({}, {}, { loops: pipeline({ everyMinutes: 1440 }) });
@@ -1866,7 +1893,7 @@ describe("pipeline watch", () => {
     expect(found.calls.posts).toEqual([]);
     expect(found.calls.shell).toEqual([]);
     expect(JSON.parse(b.read(`pipeline/${HOUSEHOLD}.json`)).events[0].status).toBe("posted");
-  });
+  }, PIPELINE_TICK_TIMEOUT_MS);
 
   test("an idle item is dropped when a green run contains its commit", () => {
     const b = board({}, {}, { loops: pipeline(), worker: { kinds: ["verify"] } });
@@ -1881,7 +1908,7 @@ describe("pipeline watch", () => {
     expect(runTick(deps(), { host: HOST })).toBe(0);
     expect(b.out).toContain(`PIPELINE DROP ${SLUG} green=bbbbbbb`);
     expect(b.item(SLUG).state).toBe("dropped");
-  });
+  }, PIPELINE_TICK_TIMEOUT_MS);
 
   test("a failing or invalid status command is one WARN and files nothing", () => {
     const b = board({}, {}, { loops: pipeline() });
@@ -1889,7 +1916,7 @@ describe("pipeline watch", () => {
     expect(runTick(b.deps(overrides), { host: HOST, init: true })).toBe(0);
     expect(lines(b.out, `WARN pipeline ${HOUSEHOLD}`)).toEqual([`WARN pipeline ${HOUSEHOLD}: the status output is not JSON`]);
     expect(existsSync(join(b.clone, `pipeline/${HOUSEHOLD}.json`))).toBe(false);
-  });
+  }, PIPELINE_TICK_TIMEOUT_MS);
 
   test("a disabled block, a paused project, or no block runs no command", () => {
     for (const loops of [pipeline({ enabled: false }), {}]) {
@@ -1903,5 +1930,5 @@ describe("pipeline watch", () => {
     const { calls, overrides } = fakes(() => redStatus);
     expect(runTick(b.deps(overrides), { host: HOST, init: true })).toBe(0);
     expect(calls.shell).toEqual([]);
-  });
+  }, PIPELINE_TICK_TIMEOUT_MS);
 });

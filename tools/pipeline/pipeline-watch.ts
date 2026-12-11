@@ -7,7 +7,7 @@
 // - One open fix item per pipeline and failed phase: a later red run in the same phase is
 //   appended to that item's log; another phase gets its own item.
 // - An open item that no agent has started is dropped when a green run of its pipeline
-//   contains its red commit.
+//   contains every red commit the item stands for.
 // - With Slack configured, each item gets at most one `filed`, `merged` and `blocked` event,
 //   recorded `pending` before it is posted and `posted` after.
 import type { PipelineRun, PipelineStatus } from "./pipeline-contract.ts";
@@ -20,6 +20,9 @@ export interface OpenItem {
   slug: string;
   /** The red commit the item was filed for. */
   sha: string;
+  /** Every red commit the item stands for: the first and each appended run's. A green run
+   * drops the item only when it contains all of them. */
+  shas: string[];
 }
 
 export interface WatchEvent {
@@ -104,7 +107,12 @@ export function parseWatchState(text: string): WatchState {
   if (checkedAt !== null && (typeof checkedAt !== "string" || Number.isNaN(Date.parse(checkedAt)))) throw new Error("checkedAt must be a time or null");
   if (!Array.isArray(seen) || !seen.every((key) => typeof key === "string")) throw new Error("seen must be a list of strings");
   const strings = (value: unknown, keys: string[]): boolean => isRecord(value) && keys.every((key) => typeof value[key] === "string");
-  if (!Array.isArray(open) || !open.every((entry) => strings(entry, ["pipeline", "phase", "slug", "sha"]))) throw new Error("open is malformed");
+  if (
+    !Array.isArray(open) ||
+    !open.every((entry) => strings(entry, ["pipeline", "phase", "slug", "sha"]) && Array.isArray(entry.shas) && entry.shas.every((sha: unknown) => typeof sha === "string"))
+  ) {
+    throw new Error("open is malformed");
+  }
   if (
     !Array.isArray(events) ||
     !events.every(
@@ -120,7 +128,7 @@ export function parseWatchState(text: string): WatchState {
     version: 1,
     checkedAt: checkedAt as string | null,
     seen: seen as string[],
-    open: (open as OpenItem[]).map(({ pipeline, phase, slug, sha }) => ({ pipeline, phase, slug, sha })),
+    open: (open as OpenItem[]).map(({ pipeline, phase, slug, sha, shas }) => ({ pipeline, phase, slug, sha, shas: [...shas] })),
     events: (events as WatchEvent[]).map(({ slug, pipeline, event, status, since }) => ({ slug, pipeline, event, status, since })),
   };
 }
@@ -207,7 +215,7 @@ export function planWatch(input: WatchInput): WatchPlan {
 
   // Open items first: their board state decides events and whether they stay open.
   let open: OpenItem[] = [];
-  for (const entry of input.state.open) {
+  for (const entry of input.state.open.map((item) => ({ ...item, shas: [...item.shas] }))) {
     const view = input.item(entry.slug);
     if (view === null || view.state === "dropped") continue;
     if (INTEGRATED.has(view.state)) {
@@ -224,8 +232,8 @@ export function planWatch(input: WatchInput): WatchPlan {
       for (const entry of open) {
         const view = input.item(entry.slug);
         const idle = entry.pipeline === run.name && view !== null && view.state === "idea" && !view.started;
-        if (idle && input.contains(entry.sha, run.sha) === true) {
-          change.push({ slug: entry.slug, log: `${today}: Dropped by the pipeline watch: run ${run.runId} at ${shortSha(run.sha)} is green and contains ${shortSha(entry.sha)}.`, drop: true });
+        if (idle && entry.shas.every((sha) => input.contains(sha, run.sha) === true)) {
+          change.push({ slug: entry.slug, log: `${today}: Dropped by the pipeline watch: run ${run.runId} at ${shortSha(run.sha)} is green and contains ${entry.shas.map(shortSha).join(", ")}.`, drop: true });
           notes.push(`DROP ${entry.slug} green=${shortSha(run.sha)}`);
         } else keep.push(entry);
       }
@@ -242,6 +250,7 @@ export function planWatch(input: WatchInput): WatchPlan {
     }
     const existing = open.find((entry) => entry.pipeline === run.name && entry.phase === run.failedPhase);
     if (existing) {
+      if (!existing.shas.includes(run.sha)) existing.shas.push(run.sha);
       change.push({ slug: existing.slug, log: `${today}: The pipeline watch saw another red ${runLine(run)}.` });
       notes.push(`APPEND ${existing.slug} run=${run.runId}`);
       continue;
@@ -249,7 +258,7 @@ export function planWatch(input: WatchInput): WatchPlan {
     const slug = itemSlug(input, run, reserved);
     reserved.add(slug);
     file.push({ slug, run, text: pipelineItemText(input.project, slug, run, today) });
-    open.push({ pipeline: run.name, phase: run.failedPhase!, slug, sha: run.sha });
+    open.push({ pipeline: run.name, phase: run.failedPhase!, slug, sha: run.sha, shas: [run.sha] });
     if (input.slack) record(events, slug, run.name, "filed", now);
     notes.push(`FILE ${slug} run=${run.runId}`);
   }
@@ -261,7 +270,8 @@ export function planWatch(input: WatchInput): WatchPlan {
       checkedAt: now.toISOString(),
       seen: seen.slice(-SEEN_LIMIT),
       open,
-      events: events.filter((entry) => entry.status === "pending" || Date.parse(entry.since) >= cutoff),
+      // An open item keeps every event record, so a long-blocked item is never posted twice.
+      events: events.filter((entry) => entry.status === "pending" || open.some((item) => item.slug === entry.slug) || Date.parse(entry.since) >= cutoff),
     },
     file,
     change,

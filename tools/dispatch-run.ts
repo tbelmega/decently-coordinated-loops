@@ -94,6 +94,7 @@ import { expandHome } from "./registration.ts";
 import { insertActiveRow, replaceActiveRow } from "./render.ts";
 import type { PipelineConfig, PipelineSlackConfig } from "./pipeline/pipeline-config.ts";
 import { parsePipelineStatus } from "./pipeline/pipeline-contract.ts";
+import { gitContains } from "./pipeline/pipeline-git.ts";
 import {
   claimCommandText,
   emptyWatchState,
@@ -243,6 +244,11 @@ export function reviveSubject(slug: string): string {
   return `Revive ${slug} from blocked after snooze`;
 }
 const REVIVE_SUBJECT_PATTERN = "^Revive .* from blocked after snooze$";
+/** Every pipeline watch commit ends its subject with this; like a revival, it is the program's
+ * own bookkeeping, so it starts no quiet period. */
+const PIPELINE_SUBJECT_SUFFIX = " (pipeline watch)";
+/** A basic regular expression, as `git log --grep` reads it: there `(` is literal. */
+const PIPELINE_SUBJECT_PATTERN = " (pipeline watch)$";
 
 /** True for a diff of an item that only deletes `snoozed-until` (and dates the edit): the
  * owner asking for the item to be taken up at once, so it starts no quiet period. */
@@ -397,7 +403,7 @@ function buildContext(session: Session, workers: Workers, state: DispatchState, 
     control,
     now: deps.now(),
     lastCommitAt(path) {
-      const commits = ["log", "-1", "--invert-grep", `--grep=${REVIVE_SUBJECT_PATTERN}`];
+      const commits = ["log", "-1", "--invert-grep", `--grep=${REVIVE_SUBJECT_PATTERN}`, `--grep=${PIPELINE_SUBJECT_PATTERN}`];
       const log = git(deps.root, [...commits, "--format=%cI", "--", path]);
       if (!log.ok || !log.out) return null;
       const diff = git(deps.root, [...commits, "--format=", "-p", "-U0", "--no-color", "--no-ext-diff", "--no-textconv", "--", path]);
@@ -1256,6 +1262,7 @@ class Tick {
     const outcome = this.write(
       (read) => {
         plan = null;
+        if (!this.watchAllowed(project, block, read)) return null;
         const previous = readWatchState(read, statePath);
         const today = this.today();
         const next = planWatch({
@@ -1292,11 +1299,11 @@ class Tick {
         }
         if (board !== null) files["BOARD.md"] = board;
         const message = next.file.length
-          ? `File ${next.file.map((f) => f.slug).join(", ")} from the pipeline watch`
+          ? `File ${next.file.map((f) => f.slug).join(", ")}`
           : next.change.some((c) => c.drop)
             ? `Drop ${next.change.filter((c) => c.drop).map((c) => c.slug).join(", ")}: its pipeline is green again`
-            : `Record the ${project} pipeline watch`;
-        return { files, message };
+            : `Record red ${project} runs`;
+        return { files, message: `${message}${PIPELINE_SUBJECT_SUFFIX}` };
       },
       () => [],
       false,
@@ -1307,7 +1314,7 @@ class Tick {
       return;
     }
     for (const note of done.notes) this.deps.out(`PIPELINE ${note}`);
-    if (!block.claimCommand) return;
+    if (!block.claimCommand || !this.watchAllowed(project, block)) return;
     const shell = this.deps.pipelineShell ?? loginShell;
     for (const filed of done.file) {
       const command = claimCommandText(block.claimCommand, { pipeline: filed.run.name, sha: filed.run.sha, run: filed.run.runId, item: filed.slug });
@@ -1318,11 +1325,28 @@ class Tick {
     }
   }
 
+  /** Whether the watch may still act for `project` with the configuration it started from:
+   * against the tree a write fetched (`read`) when given, else the checkout. A pause, an
+   * exclusion, or a changed or removed pipeline block published meanwhile stops it. */
+  private watchAllowed(project: string, expected: PipelineConfig | PipelineSlackConfig, read?: Reader): boolean {
+    if (read && !checkoutCurrent(this.deps.root, read, ["loops.json", CONTROL_FILE])) return false;
+    if (!this.reload()) return false;
+    let control: DispatchControl;
+    try {
+      control = readControl(this.deps.root);
+    } catch {
+      return false;
+    }
+    const block = this.session.config.pipeline?.[project];
+    if (!block || !block.enabled || control.paused || control.pausedProjects.includes(project) || this.dispatch.excludeProjects.includes(project)) return false;
+    const current = "statusCommand" in expected ? block : block.slack;
+    return JSON.stringify(current) === JSON.stringify(expected);
+  }
+
   private repoContains(project: string, ancestor: string, descendant: string): boolean | null {
     const repo = localRepo(this.session.config, project, this.deps.home);
-    if (!repo || !existsSync(repo)) return null;
-    const result = spawnSync("git", ["-C", repo, "merge-base", "--is-ancestor", ancestor, descendant], { encoding: "utf8", timeout: 30_000 });
-    return result.status === 0 ? true : result.status === 1 ? false : null;
+    if (!repo) return null;
+    return gitContains(repo, ancestor, descendant);
   }
 
   /** Posts every pending event, then records the delivered ones as posted. An event whose post
@@ -1336,6 +1360,7 @@ class Tick {
       this.deps.out(`WARN pipeline ${project}: ${statePath} unreadable: ${(error as Error).message}`);
       return;
     }
+    if (!this.watchAllowed(project, slack)) return;
     const post = this.deps.pipelinePost ?? postWithCli;
     const delivered: string[] = [];
     for (const event of state.events) {
@@ -1359,7 +1384,8 @@ class Tick {
           return { ...event, status: "posted" as const };
         });
         if (!changed) return null;
-        return { files: { [statePath]: watchStateText({ ...fresh, events }) }, message: `Record the ${project} pipeline watch posts` };
+        if (!this.watchAllowed(project, slack, read)) return null;
+        return { files: { [statePath]: watchStateText({ ...fresh, events }) }, message: `Record ${project} pipeline posts${PIPELINE_SUBJECT_SUFFIX}` };
       },
       () => [],
       false,

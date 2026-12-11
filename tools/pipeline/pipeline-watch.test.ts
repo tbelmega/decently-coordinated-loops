@@ -59,7 +59,7 @@ describe("planWatch", () => {
     expect(item.frontmatterErrors ?? []).toEqual([]);
     expect(validateItem(item)).toEqual([]);
     expect([item.state, item.autonomy, item.nextActor, item.spec]).toEqual(["idea", "auto", "agent", "waived"]);
-    expect(plan.state.open).toEqual([{ pipeline: "web", phase: "prepare", slug, sha: A }]);
+    expect(plan.state.open).toEqual([{ pipeline: "web", phase: "prepare", slug, sha: A, shas: [A] }]);
     expect(plan.state.seen).toEqual(["web/1"]);
     expect(plan.state.events).toEqual([{ slug, pipeline: "web", event: "filed", status: "pending", since: NOW.toISOString() }]);
   });
@@ -108,6 +108,30 @@ describe("planWatch", () => {
     expect([older.change, older.state.open.length]).toEqual([[], 1]);
     const unknown = planWatch(input([green("2", B)], { state, contains: () => null }, items));
     expect(unknown.change).toEqual([]);
+  });
+
+  test("an item with an appended red run is dropped only by a green run containing every red commit", () => {
+    const first = afterFiling(red("1", A));
+    const slug = first.open[0]!.slug;
+    const items = { [slug]: { state: "idea", started: false } };
+    const appended = planWatch(input([red("2", B)], { state: first }, items)).state;
+    // Linear history A < B < C: "contains" is true when the ancestor is not later than the descendant.
+    const order = [A, B, C];
+    const contains = (ancestor: string, descendant: string) => order.indexOf(ancestor) <= order.indexOf(descendant);
+    expect(planWatch(input([green("3", A)], { state: appended, contains }, items)).change).toEqual([]);
+    expect(planWatch(input([green("4", C)], { state: appended, contains }, items)).change.map((c) => c.drop)).toEqual([true]);
+  });
+
+  test("a posted event of an item that stays open is never recorded again, however old", () => {
+    const state = afterFiling(red("1", A));
+    const slug = state.open[0]!.slug;
+    const items = { [slug]: { state: "blocked", started: true } };
+    const blocked = planWatch(input([], { state }, items)).state;
+    const posted: WatchState = { ...blocked, events: blocked.events.map((e) => ({ ...e, status: "posted" as const })) };
+    const later = new Date(NOW.getTime() + 32 * 24 * 3_600_000);
+    const first = planWatch(input([], { state: posted, now: later }, items)).state;
+    const second = planWatch(input([], { state: first, now: later }, items)).state;
+    expect(second.events.filter((e) => e.status === "pending")).toEqual([]);
   });
 
   test("a started item is never dropped", () => {
