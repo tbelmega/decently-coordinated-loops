@@ -91,7 +91,7 @@ export interface HuntWorkMessageInput {
 
 export function huntWorkMessage(input: HuntWorkMessageInput): string {
   return [
-    `Central dispatch started this thread for the scheduled bug hunt in the project ${input.project}.`,
+    `Central dispatch started the scheduled bug hunt in the project ${input.project}.`,
     `Run /loops-hunt ${input.project} (the loops-hunt skill) for one firing.`,
     `Host: ${input.host}. Lane: ${input.lane}. Dispatch token: ${input.token}.`,
     `Work in the permanent slot ${input.slot}: central dispatch reserved it for this firing. Use no other checkout.`,

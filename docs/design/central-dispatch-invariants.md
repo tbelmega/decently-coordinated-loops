@@ -54,7 +54,7 @@ pause excludes every other writer of the checkout.
 6. The values a claim replaces are saved to the state before the claim is pushed.
 7. Work and continue messages are sent only while the claim is active (newest dispatch
    token, not ended, claimed state, agent's turn) and, for a T3 thread, the thread
-   reports mode "auto". A Codex job gets its work message as its prompt at start.
+   reports mode "auto". A CLI job gets its work message as its prompt at start.
 8. A thread that logged anything under its token never gets the work again.
 9. Cleanup (release, park) never overwrites an item that changed since the claim or
    that another claim took over; release and park lines end the claim with the ended
@@ -75,7 +75,7 @@ pause excludes every other writer of the checkout.
 16. An entry is saved with its worker, executor and route before its claim is pushed and
     holds a slot of that worker from then on, `starting` included. A start whose answer
     is lost is found by its claim token next tick (thread title, or the job status file)
-    and adopted, never started twice. For a Codex job, "no such job" counts only from
+    and adopted, never started twice. For a CLI job, "no such job" counts only from
     `fence`, which records the token as never to start, so a request still on its way
     refuses when it arrives. A T3 thread found later than its release is harmless: it got
     only the handshake, and work is sent only by the program.
@@ -85,17 +85,18 @@ pause excludes every other writer of the checkout.
     again and the item re-read; a line under the claim token ends the entry whatever the
     process state.
 19. The job launcher writes the status file before spawning anything and is the process
-    that spawns and records Codex, so no launcher-started Codex job runs without a status
-    file. The supervisor leads its own process group and records it before spawning Codex
+    that spawns and records the CLI, so no launcher-started CLI job runs without a status
+    file. The supervisor leads its own process group and records it before spawning the CLI
     into it, so a job is alive while any process of that group lives, even if the
     supervisor was killed before it named the child; a record from before the host's last
-    boot is never alive. A stop request is passed to Codex and the
-    exit recorded only once Codex ended. A stopped job without a session id parks; with
+    boot is never alive. A stop request is passed to the CLI and the
+    exit recorded only once the CLI ended. A stopped item job without a session id parks; with
     one it is resumed once, a limit the worker enforces itself so a lost reply cannot grant
     a second resume. Prompts, status files and logs are owner-only; the prompt is deleted
-    once Codex holds it.
+    once the CLI holds it. Claude print mode waits for background work without a time limit.
+    A stopped hunt is never resumed.
 20. Configured executables are command names or absolute or `~/` paths. The host that runs
-    a command resolves the shell (the configured one or `$SHELL`), `t3`, `codex` and DCL
+    a command resolves the shell (the configured one or `$SHELL`), `t3`, `claude`, `codex` and DCL
     clone on its own filesystem first and refuses (exit 97) any that lands inside a
     project repository the configuration names, a Git work tree holding a `BOARD.md`, or a
     root in the host's own `~/.config/dcl/guard-roots`, which no board edit can change. That

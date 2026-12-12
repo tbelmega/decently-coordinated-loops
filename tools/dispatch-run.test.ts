@@ -55,7 +55,7 @@ interface Worker {
   control(change: { down?: boolean; dropReplyMatching?: string }): void;
   commands(): string[];
   codex(config: Record<string, unknown>): void;
-  codexCalls(): { args: string[]; cwd: string; stdin: string }[];
+  codexCalls(): { ceiling?: string; args: string[]; cwd: string; stdin: string }[];
   release(): void;
 }
 
@@ -1525,6 +1525,7 @@ describe("remote workers", () => {
     expect(first.stdin).toContain("Claim token: d-00000001");
     expect(runTick(b.deps(), { host: HOST })).toBe(0);
     waitForJob(worker, "d-00000001", "exited");
+    expect(worker.codexCalls().map(call => call.ceiling)).toEqual(["0", "0"]);
     expect(worker.codexCalls()[1]!.args.slice(-3)).toEqual(["--resume", "build-session", "continue"]);
     expect(runTick(b.deps(), { host: HOST })).toBe(0);
     expect(b.read("items/a.md")).toContain("the Claude job");

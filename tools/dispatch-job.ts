@@ -379,7 +379,13 @@ function supervise(args: Record<string, string>): number {
   const input = status.mode === "start" && existsSync(p.prompt) ? openSync(p.prompt, "r") : "ignore";
   const claudeArgs = ["-p", "--verbose", "--output-format", "stream-json", "--permission-mode", "auto", "--model", status.model];
   if (status.mode === "resume") claudeArgs.push("--resume", status.sessionId!, "continue");
-  const child = spawn(status.claude ?? status.codex, status.claude ? claudeArgs : codexArgs, { cwd: status.cwd, stdio: [input, "pipe", "inherit"], env: process.env });
+  // Print mode must wait for background checks, including reviews longer than a turn.
+  const env = status.claude ? { ...process.env, CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS: "0" } : process.env;
+  const child = spawn(status.claude ?? status.codex, status.claude ? claudeArgs : codexArgs, {
+    cwd: status.cwd,
+    stdio: [input, "pipe", "inherit"],
+    env,
+  });
   // The child holds the prompt open; the file itself is no longer needed.
   rmSync(p.prompt, { force: true });
   update(child.pid === undefined ? {} : { childPid: child.pid, childStart: processStartTime(child.pid) });

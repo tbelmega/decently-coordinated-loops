@@ -221,7 +221,7 @@ has already claimed, named in its work message with a kind (`verify`, `merge` or
   `snoozed-until` (and, for a park, `snoozed-from`) at cleanup and takes the item up again
   when it ends.
 
-A dispatched hunt thread (kind `hunt`, titled `Hunt <project> [<token>]`) has no item:
+A dispatched hunt (kind `hunt`, a CLI job or a T3 thread titled `Hunt <project> [<token>]`) has no item:
 it runs `/loops-hunt <project>` instead of this procedure and writes its token in the hunt
 ledger's firing row. Items the hunt files with `spec: waived` carry the owner's standing
 ruling for that class of finding, so a `build` of one needs no spec.

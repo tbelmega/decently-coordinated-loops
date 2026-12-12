@@ -740,6 +740,14 @@ describe("decideJobObservation", () => {
     expect(decide({ job: job({ sessionId: undefined, exitCode: 127 }) })).toMatchObject({ reason: "the Codex job stopped before it reported a session (exit 127)" });
   });
 
+  test("Claude launch errors stay in the worker log", () => {
+    const entry = { ...codexEntry(), executor: "claude-cli" as const, lane: "claude" };
+    expect(decide({ entry, job: job({ sessionId: undefined, exitCode: 1, logTail: "private output" }) })).toEqual({
+      action: "park",
+      reason: "the Claude job stopped before it reported a session (exit 1)",
+    });
+  });
+
   test("a line under the claim token means the job ended on purpose, whatever the process state", () => {
     const finished = { ...view, text: `${text}- 2026-11-22: Verified (dispatch d-00000001).\n` };
     expect(decide({ item: finished })).toEqual({ action: "drop", reason: "the job ended on purpose" });

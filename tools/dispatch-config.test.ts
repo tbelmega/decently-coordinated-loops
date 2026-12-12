@@ -176,3 +176,15 @@ describe("loadConfig dispatch section", () => {
     }
   });
 });
+
+test("Claude CLI settings require a known lane and guarded worker executable", () => {
+  const build = { type: "claude-cli", lane: "claude" } as const;
+  const config = minimal({ huntExecutor: "claude-cli", executors: { ...EXECUTORS, build } });
+  expect(validateDispatchConfig(config).executors.build).toEqual(build);
+  expect(() => validateDispatchConfig({ ...config, huntExecutor: "codex-cli" })).toThrow("huntExecutor");
+  for (const invalid of [{ ...build, model: "other" }, { ...build, lane: "missing" }]) {
+    expect(() => validateDispatchConfig(minimal({ executors: { ...EXECUTORS, build: invalid } }))).toThrow("executors.build");
+  }
+  const workers = [{ host: HOST, slots: 1, claudeBin: "./local" }];
+  expect(() => validateDispatchConfig({ ...config, workers })).toThrow("claudeBin");
+});

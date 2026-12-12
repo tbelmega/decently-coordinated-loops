@@ -27,7 +27,7 @@ if (args[0] === "--version") {
 }
 const claude = args[0] === "-p";
 const stdin = args.at(-1) === "-" || (claude && !args.includes("--resume")) ? readFileSync(0, "utf8") : "";
-appendFileSync(join(home, "fake-codex-calls.jsonl"), `${JSON.stringify({ args, cwd: process.cwd(), stdin })}\n`);
+appendFileSync(join(home, "fake-codex-calls.jsonl"), `${JSON.stringify({ args, cwd: process.cwd(), stdin, ...(claude ? { ceiling: process.env.CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS } : {}) })}\n`);
 if (config.sessionId) console.log(JSON.stringify(claude ? { type: "system", subtype: "init", session_id: config.sessionId } : { type: "thread.started", thread_id: config.sessionId }));
 console.log(JSON.stringify({ type: "turn.started" }));
 const holdPath = join(home, "fake-codex-hold");

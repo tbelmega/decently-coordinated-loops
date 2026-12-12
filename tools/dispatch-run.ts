@@ -56,6 +56,7 @@ import {
   decideHuntObservation,
   decideJobObservation,
   decideObservation,
+  executorLane,
   huntStartProblem,
   mergeCheckout,
   planDispatch,
@@ -619,7 +620,11 @@ function decide(session: Session, entry: DispatchEntry, readOnly = false, starte
     if (isJob(entry)) {
       const job = readOnly ? peekJob(session, entry) : observeJob(session, entry);
       if (job.kind === "unreachable") return { action: "unreachable" };
-      if (job.kind === "none") return { action: "release", reason: "the hunt job is absent" };
+      if (job.kind === "none") {
+        return entry.phase === "starting"
+          ? { action: "release", reason: "the hunt job was never started" }
+          : { action: "drop", reason: "the hunt job status is missing", result: "interrupted" };
+      }
       entry.jobLog = job.job.log;
       if (entry.phase === "starting") return { action: "adopt", threadId: entry.token };
       if (job.job.alive) return { action: "keep", note: "running" };
@@ -1720,7 +1725,7 @@ class Tick {
       const problem = huntUnauthorized(this.session, entry);
       if (problem) {
         this.release(entry, problem);
-        return false;
+        return this.stopReason === null;
       }
       entry.cwd = entry.threadProject;
     }
@@ -1733,7 +1738,10 @@ class Tick {
     if (behind) return "the clone could not be fast-forwarded to the pushed claim";
     if (!this.reload()) return "the fetched configuration no longer allows starts";
     if (readControl(this.deps.root).paused) return "central dispatch was paused";
-    if (entry.kind !== "hunt" && this.dispatch.executors[entry.kind].type !== entry.executor) return "the executor changed after the claim";
+    if (entry.kind !== "hunt") {
+      const executor = this.dispatch.executors[entry.kind];
+      if (executor.type !== entry.executor || executorLane(executor) !== entry.lane) return "the executor or lane changed after the claim";
+    }
     const item = observeItem(this.deps.root, entry.slug);
     if (item.location !== "items" || activeClaimToken(item.text) !== entry.token) return "the claim is no longer the item's active claim";
     const snoozed = snoozeProblem(item.item, this.deps.now());
