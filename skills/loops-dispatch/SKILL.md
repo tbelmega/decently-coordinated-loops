@@ -181,10 +181,14 @@ follows loops-pickup → Dispatched item. Absent or `enabled: false`, it starts 
   any kind at once (`kinds` narrows which), and only in a tick where it answers SSH. A
   worker that does not answer keeps every claim it holds and gets nothing new. The control
   host runs no job unless it is listed as a worker itself (an entry without `ssh`).
-- **The kind of work picks the executor** (`dispatch.executors`): a T3 Code thread on a
-  lane (`type: "t3"`), or a Codex CLI job (`type: "codex-cli"`) that the worker's own DCL
-  clone starts and supervises (`tools/dispatch-job.ts`, status and log under
-  `~/.local/state/dcl/jobs/` on the worker). Both get the same work message.
+- **The kind of work picks the executor** (`dispatch.executors`). Each of `build`,
+  `verify` and `merge` takes a T3 thread (`{"type":"t3","lane":"…"}`), Claude Code
+  (`{"type":"claude-cli","lane":"claude"}`) or Codex (`{"type":"codex-cli","model":"…"}`).
+  Claude uses the named lane's slot and model with `claude -p --permission-mode auto`.
+  Choose a Claude model for that lane. Only T3 uses the lane's provider. The worker's
+  DCL launcher supervises CLI jobs and keeps private status and logs under
+  `~/.local/state/dcl/jobs/`. A stopped item job can resume once by session ID.
+  All executors receive the same work message. No executor substitutes for another.
 - **Where a start goes:** among workers that take the kind, answer, have the project's
   repository, a ready executor and a free slot (and, for a build in a slotted project, an
   idle worktree slot there), the one with the most free slots, ties in configuration
@@ -192,8 +196,8 @@ follows loops-pickup → Dispatched item. Absent or `enabled: false`, it starts 
   in the recorded worktree (else the project's primary checkout there) once Git confirms
   it exists; without a recorded host a merge is not dispatched.
 - **Commands run through the worker's login shell** (`ssh -o BatchMode=yes <ssh>
-  '<shell> -lc ...'`), so `t3`, `codex` and `bun` resolve as in a terminal there;
-  `t3Bin`, `codexBin`, `dclHome` and `shell` per worker override, as command names or
+  '<shell> -lc ...'`), so `t3`, `claude`, `codex` and `bun` resolve as in a terminal there;
+  `t3Bin`, `claudeBin`, `codexBin`, `dclHome` and `shell` per worker override, as command names or
   absolute or `~/` paths. Each worker resolves them itself (symlinks included) before
   running anything and refuses one that lands inside a project repository, any Git work
   tree holding a `BOARD.md` (a data repo), or a root listed in the worker's own
@@ -204,8 +208,9 @@ follows loops-pickup → Dispatched item. Absent or `enabled: false`, it starts 
   follow symlinks); plan shows such a worker as unreachable with a `dcl-guard` reason.
 - **Scheduled hunts** (kind `hunt`): for a project with a `loops.json → hunt.<project>`
   block, `enabled: true` and a hunt state file (`hunt/<project>.json`, written by
-  `/loops-hunt setup`), a tick starts a T3 Code thread on the block's `lane` titled
-  `Hunt <project> [<token>]`, whose work message runs `/loops-hunt <project>` and names
+  `/loops-hunt setup`), a tick uses the block's `lane`. With `dispatch.huntExecutor` set
+  to `claude-cli` it starts a Claude job. With `t3` (the default) it starts a thread
+  titled `Hunt <project> [<token>]`. The work message runs `/loops-hunt <project>` and names
   the permanent slot dispatch gave it: the worker's first slot of the lane that no board
   item records as its `execution.worktree`. A slot an interrupted firing left dirty or
   unintegrated still counts, since each firing resets its slot. The lane must be a
@@ -219,10 +224,10 @@ follows loops-pickup → Dispatched item. Absent or `enabled: false`, it starts 
   the project); one per project at a time; ordered after `verify` and `merge`, before
   `build`; it takes a worker slot and a lane slot like a build and counts toward every
   limit. A worker takes hunts only when its `kinds` lists `hunt` (the default is build,
-  verify, merge). The work message goes out only in the tick that started the thread, once,
+  verify, merge). The work message goes out only in the starting tick, once,
   after that tick fetched the data repo again and found the hunt still enabled, nothing
   paused, and its lane, worker route and project path unchanged; a later tick ends a hunt
-  thread that has no work yet, and a hunt thread that stops working is dropped, never
+  thread that has no work yet, and a stopped hunt job or thread is dropped, never
   continued or parked.
 - **Pipeline watch** (optional, `loops.json → pipeline.<project>`): after the revival step
   and before claiming, each tick runs the `statusCommand` of every enabled project whose
@@ -306,7 +311,7 @@ Commands:
 - `tick --host <name> [--init]` - observe dispatched threads and jobs, clean up, revive
   expired blocked items, claim, start. Runs in a clone of the data repo dedicated to the program; `--init` once, and
   again only after checking each worker for threads whose title ends with a claim tag
-  such as `[d-1a2b3c4d]`, and for Codex job status files, when the state file was lost.
+  such as `[d-1a2b3c4d]`, and for CLI job status files, when the state file was lost.
 - `status` - dispatched items and running hunts with worker, executor, phase, thread id or job log path,
   item state; worker cooldowns; pause flags.
 - `pause [--project <name>] [--note <text>]`, `resume [--project <name>]` - the committed
@@ -315,7 +320,7 @@ Commands:
 **Adding a worker** is a configuration change: give it the project repositories, a DCL
 clone outside every project repository (its `tools/dispatch-job.ts` is the launcher; set
 the entry's `dclHome`, or export `DCL_HOME` in the worker's login shell, since the
-installer does not), `bun`, and the executables its kinds need (`codex`, and `t3` with a running T3 Code server for builds); add its entry; check
+installer does not), `bun`, and the executables its kinds need (`codex`, `claude`, or `t3` with a running T3 Code server). Update the controller and workers before enabling Claude CLI. Confirm the worker login can run the selected model unattended. Add its entry and check
 `plan`; then run one supervised `tick` and confirm the job's outcome on the board before
 the timer runs unattended. A worker whose job fails for a missing prerequisite (secrets,
 credentials, browsers) is removed or its `kinds` narrowed until it is provisioned.

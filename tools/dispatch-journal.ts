@@ -66,7 +66,7 @@ export function outcomeEvent(fields: Omit<OutcomeEvent, "id" | "event">): Outcom
 
 const RESULTS = new Set<string>(["advanced", "hold", "parked", "interrupted", "released", "completed"]);
 const KINDS = new Set<string>(["verify", "merge", "build", "hunt"]);
-const EXECUTORS = new Set<string>(["t3", "codex-cli"]);
+const EXECUTORS = new Set<string>(["t3", "codex-cli", "claude-cli"]);
 const TOKEN = /^d-[0-9a-f]{8}$/;
 const ISO_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/;
 

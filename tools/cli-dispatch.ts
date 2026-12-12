@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 // Central dispatch: assigns eligible board items and starts each one as a job on a worker
-// host listed in the `dispatch` section of loops.json (a T3 Code thread or a Codex CLI job,
+// host listed in the `dispatch` section of loops.json (a T3 Code thread or a Claude Code or Codex CLI job,
 // by kind of work), one job per worker slot. Run from the data repo root (for `tick`, a
 // clone dedicated to the program):
 //

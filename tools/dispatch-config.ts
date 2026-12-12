@@ -29,12 +29,11 @@ export interface DispatchCodexConfig {
  * takes these. */
 export const ITEM_KINDS: readonly ItemKind[] = ["build", "verify", "merge"];
 
-/** Every kind a worker may list. `hunt` runs on the lane its project's `hunt` block names, so
- * it has no executor, and a worker takes it only when its `kinds` lists it. */
+/** Every kind a worker may list. `hunt` runs on the lane its project's `hunt` block names, and a worker takes it only when its `kinds` lists it. */
 export const DISPATCH_KINDS: readonly DispatchKind[] = [...ITEM_KINDS, "hunt"];
 
-/** How one kind of work runs: as a T3 Code thread on a lane, or as a Codex CLI job. */
-export type DispatchExecutor = { type: "t3"; lane: string } | { type: "codex-cli"; model: string };
+/** How one kind of work runs: as a thread or a supervised CLI job. */
+export type DispatchExecutor = { type: "t3" | "claude-cli"; lane: string } | { type: "codex-cli"; model: string };
 
 export type ExecutorType = DispatchExecutor["type"];
 
@@ -49,6 +48,7 @@ export interface DispatchWorker {
   kinds: DispatchKind[];
   t3Bin?: string;
   codexBin?: string;
+  claudeBin?: string;
   /** The worker's DCL clone, which runs the job launcher. Absent: `$DCL_HOME` on the worker. */
   dclHome?: string;
   /** The login shell commands run through. Absent: the worker's `$SHELL`. */
@@ -71,6 +71,7 @@ export interface DispatchConfig {
   excludeProjects: string[];
   t3: DispatchT3Config;
   codex: DispatchCodexConfig;
+  huntExecutor?: "t3" | "claude-cli";
   lanes: DispatchLane[];
   workers: DispatchWorker[];
   executors: Record<ItemKind, DispatchExecutor>;
@@ -88,6 +89,7 @@ const TOP_KEYS = [
   "excludeProjects",
   "t3",
   "codex",
+  "huntExecutor",
   "lanes",
   "workers",
   "executors",
@@ -97,7 +99,7 @@ const TOP_KEYS = [
 const LANE_KEYS = ["name", "provider", "model"] as const;
 const T3_KEYS = ["bin", "mode"] as const;
 const CODEX_KEYS = ["bin"] as const;
-const WORKER_KEYS = ["host", "ssh", "slots", "kinds", "t3Bin", "codexBin", "dclHome", "shell"] as const;
+const WORKER_KEYS = ["host", "ssh", "slots", "kinds", "t3Bin", "codexBin", "claudeBin", "dclHome", "shell"] as const;
 /** Limits that existed before worker slots; named so an old configuration fails with a pointer. */
 const REMOVED_LIMITS = ["maxThreads", "maxPerProject"] as const;
 const REMOVED_LIMIT_MESSAGE = "was removed: worker slots are the only limit (set workers[].slots)";
@@ -226,7 +228,7 @@ function validateWorkers(raw: unknown, label: string, controlHost: string, proje
     }
     const result: DispatchWorker = { host, slots: integer(worker.slots, `${path}.slots`, 1), kinds: kindList(worker.kinds, `${path}.kinds`) };
     if (ssh !== undefined) result.ssh = ssh;
-    for (const key of ["t3Bin", "codexBin", "dclHome", "shell"] as const) {
+    for (const key of ["t3Bin", "codexBin", "claudeBin", "dclHome", "shell"] as const) {
       if (worker[key] !== undefined) result[key] = executable(worker[key], `${path}.${key}`, projectRepos);
     }
     return result;
@@ -242,15 +244,15 @@ function validateExecutors(raw: unknown, label: string, lanes: DispatchLane[]): 
     const value = raw[kind];
     if (value === undefined) throw new Error(`${path} is required: every kind of work needs an executor`);
     if (!isRecord(value)) throw new Error(`${path} must be an object`);
-    if (value.type === "t3") {
+    if (value.type === "t3" || value.type === "claude-cli") {
       rejectUnknownKeys(value, ["type", "lane"], path);
       const lane = nonEmptyString(value.lane, `${path}.lane`);
       if (!lanes.some((l) => l.name === lane)) throw new Error(`${path}.lane "${lane}" is not a configured lane`);
-      result[kind] = { type: "t3", lane };
+      result[kind] = { type: value.type, lane };
     } else if (value.type === "codex-cli") {
       rejectUnknownKeys(value, ["type", "model"], path);
       result[kind] = { type: "codex-cli", model: nonEmptyString(value.model, `${path}.model`) };
-    } else throw new Error(`${path}.type must be "t3" or "codex-cli"`);
+    } else throw new Error(`${path}.type must be "t3" or "codex-cli" or "claude-cli"`);
   }
   return result;
 }
@@ -292,6 +294,9 @@ export function validateDispatchConfig(raw: unknown, projectRepos: readonly stri
     codex = { bin: raw.codex.bin === undefined ? "codex" : executable(raw.codex.bin, `${label}.codex.bin`, projectRepos) };
   }
 
+  if (raw.huntExecutor !== undefined && raw.huntExecutor !== "t3" && raw.huntExecutor !== "claude-cli") {
+    throw new Error(`${label}.huntExecutor must be "t3" or "claude-cli"`);
+  }
   const lanes = validateLanes(raw.lanes, `${label}.lanes`);
   const workers = validateWorkers(raw.workers, `${label}.workers`, host, projectRepos);
   const executors = validateExecutors(raw.executors, `${label}.executors`, lanes);
@@ -311,6 +316,7 @@ export function validateDispatchConfig(raw: unknown, projectRepos: readonly stri
     excludeProjects,
     t3,
     codex,
+    ...(raw.huntExecutor === undefined ? {} : { huntExecutor: raw.huntExecutor }),
     lanes,
     workers,
     executors,

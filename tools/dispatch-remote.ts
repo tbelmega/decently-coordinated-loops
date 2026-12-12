@@ -16,12 +16,16 @@ export interface Route {
   shell?: string;
   t3Bin: string;
   codexBin: string;
+  claudeBin?: string;
   /** The worker's DCL clone; absent uses `$DCL_HOME` on the worker. */
   dclHome?: string;
 }
 
 export function routeFor(worker: DispatchWorker, dispatch: DispatchConfig): Route {
   const route: Route = { host: worker.host, t3Bin: worker.t3Bin ?? dispatch.t3.bin, codexBin: worker.codexBin ?? dispatch.codex.bin };
+  if (dispatch.huntExecutor === "claude-cli" || Object.values(dispatch.executors).some(e => e.type === "claude-cli")) {
+    route.claudeBin = worker.claudeBin ?? "claude";
+  }
   if (worker.ssh !== undefined) route.ssh = worker.ssh;
   if (worker.shell !== undefined) route.shell = worker.shell;
   if (worker.dclHome !== undefined) route.dclHome = worker.dclHome;
@@ -100,6 +104,7 @@ export function wrapLogin(route: Route, inner: string, roots?: string[]): string
   const checks = [
     guardCall("t3 executable", route.t3Bin, roots),
     guardCall("codex executable", route.codexBin, roots),
+    ...(route.claudeBin ? [guardCall("claude executable", route.claudeBin, roots)] : []),
     guardCall("DCL clone", dclHomeWord(route), roots),
   ].join("\n");
   return `${GUARD_FUNCTIONS}\n${outer}exec ${shell} -lc ${shellQuote(`${GUARD_FUNCTIONS}\n${checks}\n${inner}`)}`;

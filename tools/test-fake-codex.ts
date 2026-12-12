@@ -9,6 +9,7 @@ import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 interface FakeCodex {
+  loggedOut?: boolean;
   sessionId?: string;
   exitCode?: number;
   stderr?: string;
@@ -19,13 +20,15 @@ const home = process.env.HOME!;
 const configPath = join(home, "fake-codex.json");
 const config: FakeCodex = existsSync(configPath) ? (JSON.parse(readFileSync(configPath, "utf8")) as FakeCodex) : {};
 const args = process.argv.slice(2);
+if (args[0] === "auth" && args[1] === "status") process.exit(config.loggedOut ? 1 : 0);
 if (args[0] === "--version") {
   console.log("codex-cli 0.0.0-fake");
   process.exit(0);
 }
-const stdin = args.at(-1) === "-" ? readFileSync(0, "utf8") : "";
+const claude = args[0] === "-p";
+const stdin = args.at(-1) === "-" || (claude && !args.includes("--resume")) ? readFileSync(0, "utf8") : "";
 appendFileSync(join(home, "fake-codex-calls.jsonl"), `${JSON.stringify({ args, cwd: process.cwd(), stdin })}\n`);
-if (config.sessionId) console.log(JSON.stringify({ type: "thread.started", thread_id: config.sessionId }));
+if (config.sessionId) console.log(JSON.stringify(claude ? { type: "system", subtype: "init", session_id: config.sessionId } : { type: "thread.started", thread_id: config.sessionId }));
 console.log(JSON.stringify({ type: "turn.started" }));
 const holdPath = join(home, "fake-codex-hold");
 while (config.hold && existsSync(holdPath)) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);

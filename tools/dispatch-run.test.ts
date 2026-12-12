@@ -77,6 +77,7 @@ interface Board {
 }
 
 interface BoardOptions {
+  claudeCli?: boolean;
   noDispatch?: boolean;
   /** Remote workers reached over the fake ssh; default: none, and the control host is the only worker. */
   remote?: string[];
@@ -136,6 +137,7 @@ function board(items: Record<string, string>, dispatch: Record<string, unknown> 
     shell: "/bin/sh",
     t3Bin: fake.bin,
     codexBin,
+    ...(opts.claudeCli ? { claudeBin: codexBin } : {}),
     dclHome: DCL_ROOT,
     ...opts.worker,
   });
@@ -149,6 +151,7 @@ function board(items: Record<string, string>, dispatch: Record<string, unknown> 
       : {
           dispatch: {
             enabled: true,
+            ...(opts.claudeCli ? { huntExecutor: "claude-cli" } : {}),
             host: HOST,
             t3: { bin: fake.bin, mode: "auto" },
             lanes: [{ name: "claude", provider: "provider-a", model: "model-a" }],
@@ -1203,6 +1206,59 @@ describe("scheduled hunts", () => {
   };
   const huntThread = (b: Board) => b.fake.read().threads.find((t) => t.title.startsWith("Hunt "))!;
 
+  test("a logged-out Claude worker cannot accept a hunt or fall back to T3", () => {
+    const b = huntBoard({}, { remote: ["worker-a"], claudeCli: true });
+    const worker = b.workers["worker-a"]!;
+    slotted(worker.home, "worker-a");
+    worker.codex({ loggedOut: true });
+    expect(runPlan(b.deps(), { host: HOST })).toBe(0);
+    expect(lines(b.out, "SKIP hunt:")[0]).toContain("claude-cli not ready");
+    expect(worker.codexCalls()).toHaveLength(0);
+  });
+
+  test("a pause published during Claude hunt planning prevents launch", () => {
+    const b = huntBoard({}, { remote: ["worker-a"], claudeCli: true });
+    const worker = b.workers["worker-a"]!;
+    slotted(worker.home, "worker-a");
+    const deps = b.deps();
+    const remote = deps.remote!;
+    let paused = false;
+    deps.remote = {
+      run(route, words, options) {
+        if (!paused && words.includes("slots")) {
+          paused = true;
+          b.push(session => writeFileSync(join(session, CONTROL_FILE), controlText({ ...defaultControl(), paused: true })), "Pause dispatch");
+        }
+        return remote.run(route, words, options);
+      },
+    };
+    expect(runTick(deps, { host: HOST, init: true })).toBe(0);
+    expect(paused).toBe(true);
+    expect(worker.codexCalls()).toHaveLength(0);
+    expect(readState(b.statePath)!.entries).toHaveLength(0);
+  });
+
+  test("a remote Claude hunt uses the dedicated slot and ends without resuming", () => {
+    const b = huntBoard({}, { remote: ["worker-a"], claudeCli: true });
+    const worker = b.workers["worker-a"]!;
+    slotted(worker.home, "worker-a");
+    worker.codex({ sessionId: "hunt-session" });
+    expect(runTick(b.deps(), { host: HOST, init: true })).toBe(0);
+    const entry = readState(b.statePath)!.entries[0]!;
+    expect(entry.executor).toBe("claude-cli");
+    waitForJob(worker, entry.token, "exited");
+    const call = worker.codexCalls()[0]!;
+    expect(call.args).toContain("model-h");
+    expect(call.stdin).toContain(`/loops-hunt ${HOUSEHOLD}`);
+    expect(call.stdin).toContain("worker-a-hunter-1");
+    expect(runStatus(b.deps())).toBe(0);
+    expect(b.out.some(line => line.includes("job-status=stopped") && line.includes("hunt-session"))).toBe(true);
+    expect(runTick(b.deps(), { host: HOST })).toBe(0);
+    expect(readState(b.statePath)!.entries).toHaveLength(0);
+    expect(worker.codexCalls()).toHaveLength(1);
+    expect(b.fake.read().threads).toHaveLength(0);
+  });
+
   test("plan lists a hunt between verify and build, or says why it does not start", () => {
     const b = huntBoard({ v: itemText("v"), i: itemText("i", { state: "idea", assignee: "-" }) });
     expect(runPlan(b.deps(), { host: HOST })).toBe(0);
@@ -1453,6 +1509,26 @@ describe("remote workers", () => {
     expect(lines(b.out, "ITEM a ")).toEqual([
       `ITEM a kind=verify worker=worker-a executor=codex-cli lane=codex phase=running job=d-00000001 job-status=running session=s-worker-a job-log=worker-a:${join(b.workers["worker-a"]!.home, ".local/state/dcl/jobs/d-00000001.log")} item-state=merged token=d-00000001`,
     ]);
+  });
+
+  test("a remote Claude build uses the lane model, streams its session and resumes once", () => {
+    const b = board({ a: itemText("a", { state: "idea", assignee: "-" }) }, {}, {
+      remote: ["worker-a"], claudeCli: true, executors: { ...CODEX_CHECKS, build: { type: "claude-cli", lane: "claude" } },
+    });
+    const worker = b.workers["worker-a"]!;
+    worker.codex({ sessionId: "build-session" });
+    expect(runTick(b.deps(), { host: HOST, init: true })).toBe(0);
+    expect(b.item("a").assignee).toBe("claude");
+    expect(waitForJob(worker, "d-00000001", "exited").sessionId).toBe("build-session");
+    const first = worker.codexCalls()[0]!;
+    expect(first.args).toEqual(["-p", "--verbose", "--output-format", "stream-json", "--permission-mode", "auto", "--model", "model-a"]);
+    expect(first.stdin).toContain("Claim token: d-00000001");
+    expect(runTick(b.deps(), { host: HOST })).toBe(0);
+    waitForJob(worker, "d-00000001", "exited");
+    expect(worker.codexCalls()[1]!.args.slice(-3)).toEqual(["--resume", "build-session", "continue"]);
+    expect(runTick(b.deps(), { host: HOST })).toBe(0);
+    expect(b.read("items/a.md")).toContain("the Claude job");
+    expect(worker.codexCalls()).toHaveLength(2);
   });
 
   test("a stopped job is resumed once after a fresh fetch, then parked", () => {

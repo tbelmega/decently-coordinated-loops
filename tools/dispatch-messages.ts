@@ -27,12 +27,12 @@ export function releaseLog(date: string, reason: string, token: string): string 
   return `${date}: Released by central dispatch: ${reason}; the fields the claim wrote are restored where unchanged (dispatch ${token} ended).`;
 }
 
-/** What was parked, as the owner finds it: a T3 thread by its title, or a Codex job by its
+/** What was parked, as the owner finds it: a T3 thread by its title, or a CLI job by its
  * worker and log file. */
-export type ParkedJob = { kind: "thread"; title: string } | { kind: "codex-job"; token: string; worker: string; log: string };
+export type ParkedJob = { kind: "thread"; title: string } | { kind: "codex-job" | "claude-job"; token: string; worker: string; log: string };
 
 function parkedName(job: ParkedJob): string {
-  return job.kind === "thread" ? `the thread "${job.title}"` : `the Codex job ${job.token} on ${job.worker}`;
+  return job.kind === "thread" ? `the thread "${job.title}"` : `the ${job.kind === "claude-job" ? "Claude" : "Codex"} job ${job.token} on ${job.worker}`;
 }
 
 function lookAt(job: ParkedJob): string {

@@ -1,6 +1,6 @@
 // What central dispatch asks a worker host, over dispatch-remote.ts: the probe (reachable,
-// which project repositories are work trees, whether the job launcher and Codex CLI answer),
-// whether a recorded checkout exists, the Codex
+// which project repositories are work trees, whether the job launcher and CLIs answer),
+// whether a recorded checkout exists, the CLI
 // job commands of the launcher (dispatch-job.ts), and the read-only worktree slot report.
 // The control host copies no code to a worker: the worker's own DCL clone runs the launcher.
 import { dclHomeWord, word, type Remote, type Route, type Word } from "./dispatch-remote.ts";
@@ -14,13 +14,14 @@ export interface WorkerProbe {
   launcher: boolean;
   /** `codex --version` answers. */
   codex: boolean;
+  claude?: boolean;
 }
 
 export type ProbeResult = { reachable: true; probe: WorkerProbe } | { reachable: false; detail: string };
 
 const PROBE_MARK = "dcl-probe";
 const PROBE_TIMEOUT_MS = 30_000;
-const CODEX_CHECK_TIMEOUT_MS = 20_000;
+const CLI_CHECK_TIMEOUT_MS = 20_000;
 const JOB_TIMEOUT_MS = 45_000;
 const SLOTS_TIMEOUT_MS = 120_000;
 
@@ -40,8 +41,8 @@ export function gitWorkTree(path: string): string {
   return `[ -d ${dir} ] && [ "$(cd ${dir} && pwd -P)" = "$(top=$(git -C ${dir} rev-parse --show-toplevel 2>/dev/null) && cd "$top" && pwd -P)" ]`;
 }
 
-/** Reachability, repositories and the launcher in one bounded round trip, then Codex as a
- * separate bounded check, so a hung T3 server or a hung `codex` disables only its own
+/** Reachability, repositories and the launcher in one bounded round trip, then separate bounded
+ * checks for the CLIs, so a hung server or CLI disables only its own
  * executor and never hides the worker or its repositories. */
 export function probeWorker(remote: Remote, route: Route, repos: Record<string, string>): ProbeResult {
   const repoChecks = Object.values(repos).map((path, index) => test(gitWorkTree(path), `repo:${index}`));
@@ -55,8 +56,19 @@ export function probeWorker(remote: Remote, route: Route, repos: Record<string, 
     const match = /^repo:(\d+)$/.exec(line);
     if (match) present.add(names[Number(match[1])]!);
   }
-  const codex = remote.run(route, [{ raw: test(`${word(route.codexBin)} --version >/dev/null 2>&1`, "codex") }], { timeoutMs: CODEX_CHECK_TIMEOUT_MS });
-  return { reachable: true, probe: { repos: present, launcher: lines.includes("launcher"), codex: codex.reached && codex.stdout.split("\n").includes("codex") } };
+  const codex = remote.run(route, [{ raw: test(`${word(route.codexBin)} --version >/dev/null 2>&1`, "codex") }], { timeoutMs: CLI_CHECK_TIMEOUT_MS });
+  const probe: WorkerProbe = {
+    repos: present,
+    launcher: lines.includes("launcher"),
+    codex: codex.reached && codex.stdout.split("\n").includes("codex"),
+  };
+  if (route.claudeBin) {
+    // Old launchers must never interpret a Claude request as a Codex start.
+    const ready = `bun ${launcherWord(route)} supports-claude >/dev/null 2>&1 && ${word(route.claudeBin)} auth status --json >/dev/null 2>&1`;
+    const claude = remote.run(route, [{ raw: test(ready, "claude") }], { timeoutMs: CLI_CHECK_TIMEOUT_MS });
+    probe.claude = claude.reached && claude.stdout.split("\n").includes("claude");
+  }
+  return { reachable: true, probe };
 }
 
 /** Whether `path` is a Git work tree on the worker: true, false, or null when the worker did
@@ -84,6 +96,7 @@ export type JobObservation =
   | { kind: "unreachable"; detail: string };
 
 export interface JobStartRequest {
+  claude?: boolean;
   token: string;
   /** The working directory on the worker; a leading `~/` is the worker's home. */
   cwd: string;
@@ -127,7 +140,7 @@ function errorOf(stdout: string, fallback: string): string {
   return fallback;
 }
 
-export interface CodexJobs {
+export interface WorkerJobs {
   start(request: JobStartRequest): JobCommandResult;
   show(token: string): JobObservation;
   /** Like show, but "no such job" also fences the token, so the answer stays true. */
@@ -135,7 +148,7 @@ export interface CodexJobs {
   resume(token: string): JobCommandResult;
 }
 
-export function codexJobs(remote: Remote, route: Route): CodexJobs {
+export function workerJobs(remote: Remote, route: Route): WorkerJobs {
   const observe = (command: "show" | "fence", token: string): JobObservation => {
     const r = remote.run(route, [...launcher(route), command, "--token", token], { timeoutMs: JOB_TIMEOUT_MS });
     const job = r.reached && r.status === 0 ? parseShow(r.stdout, token) : null;
@@ -144,9 +157,11 @@ export function codexJobs(remote: Remote, route: Route): CodexJobs {
   };
   return {
     start(request) {
+      const command = request.claude ? "start-claude" : "start";
+      const binary = request.claude ? ["--claude", route.claudeBin!] : ["--codex", route.codexBin];
       const r = remote.run(
         route,
-        [...launcher(route), "start", "--token", request.token, "--cwd", request.cwd, "--model", request.model, "--codex", route.codexBin],
+        [...launcher(route), command, "--token", request.token, "--cwd", request.cwd, "--model", request.model, ...binary],
         { input: request.prompt, timeoutMs: JOB_TIMEOUT_MS },
       );
       const job = r.status === 0 ? parseShow(r.stdout, request.token) : null;

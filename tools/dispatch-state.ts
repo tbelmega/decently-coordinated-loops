@@ -19,7 +19,7 @@ export type DispatchKind = ItemKind | "hunt";
 /** starting: claimed, the start not confirmed (no thread id, or no launcher answer);
  * started: thread id recorded, work not confirmed sent (T3 only); sending: a hunt's work
  * message is being sent and is never sent again, whatever the send's outcome; running: work
- * message sent, or the Codex job confirmed started. */
+ * message sent, or the CLI job confirmed started. */
 export type EntryPhase = "starting" | "started" | "sending" | "running";
 
 export interface DispatchEntry {
@@ -27,9 +27,9 @@ export interface DispatchEntry {
   slug: string;
   project: string;
   kind: DispatchKind;
-  /** The T3 lane, or "codex" for a Codex CLI job; the slot tool and the claim's assignee. */
+  /** The configured lane, or "codex" for a Codex CLI job; the slot tool and the claim's assignee. */
   lane: string;
-  /** The claim token, which also names a Codex job on its worker. */
+  /** The claim token, which also names a CLI job on its worker. */
   token: string;
   /** The worker host the entry runs on. Absent: a legacy entry, made before workers existed,
    * on the control host; it is observed but never sent work or a continue. */
@@ -38,9 +38,9 @@ export interface DispatchEntry {
   executor?: ExecutorType;
   /** How the worker was reached when the entry was claimed; observation uses it. */
   route?: Route;
-  /** The working directory of a Codex job on its worker. */
+  /** The working directory of a CLI job on its worker. */
   cwd?: string;
-  /** The Codex job's log file on its worker, as the launcher reported it. */
+  /** The CLI job's log file on its worker, as the launcher reported it. */
   jobLog?: string;
   /** The permanent slot a hunt was given at its start; the work message names it. */
   slot?: string;
@@ -65,9 +65,9 @@ export interface DispatchEntry {
   /** True once the start command was run, so a start that is later found to have failed
    * still cools the worker down. */
   startAttempted: boolean;
-  /** Successful "continue" sends or Codex resumes. */
+  /** Successful "continue" sends or CLI resumes. */
   resumes: number;
-  /** Failed "continue" sends or Codex resumes. */
+  /** Failed "continue" sends or CLI resumes. */
   sendFailures: number;
 }
 

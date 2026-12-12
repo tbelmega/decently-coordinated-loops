@@ -1,9 +1,10 @@
 #!/usr/bin/env bun
 // The job launcher of central dispatch, run on a worker by bun from the worker's own DCL
-// clone. It starts a Codex CLI job and stays alive as its supervisor, recording what
+// clone. It starts a CLI job and stays alive as its supervisor, recording what
 // dispatch needs to observe the job in a status file:
 //
 //   dispatch-job.ts start --token <t> --cwd <dir> --model <m> [--codex <bin>]   (prompt on stdin)
+//   dispatch-job.ts start-claude --token <t> --cwd <dir> --model <m> [--claude <bin>]
 //   dispatch-job.ts show --token <t>
 //   dispatch-job.ts fence --token <t>
 //   dispatch-job.ts resume --token <t>
@@ -11,7 +12,7 @@
 //
 // The status file (`<state>/dcl/jobs/<token>.json`, the log beside it, all owner-only) is
 // written before anything is spawned, and the supervisor that records the exit is the
-// process that spawns Codex; both pids are recorded, so a job counts as alive while either
+// process that spawns the CLI; both pids are recorded, so a job counts as alive while either
 // lives. `fence` makes "no such job" final: it records the token as never to start, so a
 // start request still in flight refuses when it arrives. `slots` is the read-only worktree
 // slot report dispatch plans with. Every command prints one JSON object. Exit 0 on success,
@@ -50,6 +51,7 @@ export interface JobStatus {
   cwd: string;
   model: string;
   codex: string;
+  claude?: string;
   phase: JobPhase;
   /** What the supervisor runs next or ran last. */
   mode: "start" | "resume";
@@ -57,9 +59,9 @@ export interface JobStatus {
   pid: number;
   /** That process's start time, so a reused pid after a reboot does not look alive. */
   pidStart: string | null;
-  /** True once `pid` is the supervisor, which leads the process group Codex runs in. */
+  /** True once `pid` is the supervisor, which leads the process group the CLI runs in. */
   group?: boolean;
-  /** The Codex process the supervisor spawned, recorded so a lost supervisor does not hide it. */
+  /** The CLI process the supervisor spawned, recorded so a lost supervisor does not hide it. */
   childPid?: number;
   childStart?: string | null;
   sessionId?: string;
@@ -149,7 +151,7 @@ function groupAlive(pgid: number): boolean {
 }
 
 /** True while the job can still be working. The supervisor runs as the leader of its own
- * process group, and Codex is spawned into that group, so the group outlives a supervisor
+ * process group, and the CLI is spawned into that group, so the group outlives a supervisor
  * killed outright, even one killed before it could record the child: a job is alive while
  * its group has any process, since this boot. */
 export function jobAlive(status: JobStatus): boolean {
@@ -160,7 +162,7 @@ export function jobAlive(status: JobStatus): boolean {
   return groupAlive(status.pid);
 }
 
-/** The last line of the log that is not a Codex JSON event: an error Codex or the launcher
+/** The last line of the log that is not a CLI JSON event: an error the CLI or the launcher
  * printed in plain text, which says more than the last event. */
 function lastLogLine(path: string): string {
   if (!existsSync(path)) return "";
@@ -222,9 +224,9 @@ function readStdin(): string {
   }
 }
 
-function start(args: Record<string, string>): number {
+function start(args: Record<string, string>, claude = false): number {
   const { token, cwd, model } = args;
-  const codex = args.codex ?? "codex";
+  const codex = claude ? "" : args.codex ?? "codex";
   if (!token || !cwd || !model) return usage("start needs --token, --cwd and --model");
   const p = paths(token);
   const unsafe = privateDir(p.dir);
@@ -243,6 +245,7 @@ function start(args: Record<string, string>): number {
     cwd,
     model,
     codex,
+    ...(claude ? { claude: args.claude ?? "claude" } : {}),
     phase: "launching",
     mode: "start",
     pid: process.pid,
@@ -337,7 +340,7 @@ function resume(args: Record<string, string>): number {
   return launchSupervisor(token, status.cwd);
 }
 
-/** The Codex session id in one line of `codex exec --json` output, if it carries one. */
+/** The session ID in one line of CLI event output, if it carries one. */
 export function sessionIdOf(line: string): string | undefined {
   let event: unknown;
   try {
@@ -354,14 +357,14 @@ export function sessionIdOf(line: string): string | undefined {
   return undefined;
 }
 
-/** The detached supervisor: records itself, runs Codex, records the session and the exit. */
+/** The detached supervisor: records itself, runs the CLI, records the session and the exit. */
 function supervise(args: Record<string, string>): number {
   const { token } = args;
   if (!token) return usage("supervise needs --token");
   const p = paths(token);
   const initial = readStatus(p.status);
   if (!initial) return 3;
-  // Recorded before Codex is spawned, so from the first moment Codex can work, the record
+  // Recorded before the CLI is spawned, so from the first moment the CLI can work, the record
   // names the process group it runs in.
   let status: JobStatus = { ...initial, phase: "running", pid: process.pid, pidStart: processStartTime(process.pid), group: true, startedAt: new Date().toISOString() };
   const update = (change: Partial<JobStatus>) => {
@@ -374,7 +377,9 @@ function supervise(args: Record<string, string>): number {
       ? ["exec", "resume", "--json", "-c", 'sandbox_mode="danger-full-access"', "-m", status.model, status.sessionId!, "continue"]
       : ["exec", "--json", "--sandbox", "danger-full-access", "-m", status.model, "-C", status.cwd, "-"];
   const input = status.mode === "start" && existsSync(p.prompt) ? openSync(p.prompt, "r") : "ignore";
-  const child = spawn(status.codex, codexArgs, { cwd: status.cwd, stdio: [input, "pipe", "inherit"], env: process.env });
+  const claudeArgs = ["-p", "--verbose", "--output-format", "stream-json", "--permission-mode", "auto", "--model", status.model];
+  if (status.mode === "resume") claudeArgs.push("--resume", status.sessionId!, "continue");
+  const child = spawn(status.claude ?? status.codex, status.claude ? claudeArgs : codexArgs, { cwd: status.cwd, stdio: [input, "pipe", "inherit"], env: process.env });
   // The child holds the prompt open; the file itself is no longer needed.
   rmSync(p.prompt, { force: true });
   update(child.pid === undefined ? {} : { childPid: child.pid, childStart: processStartTime(child.pid) });
@@ -383,7 +388,7 @@ function supervise(args: Record<string, string>): number {
     update({ phase: "exited", exitCode, finishedAt: new Date().toISOString() });
     process.exit(0);
   };
-  // A stop request reaches Codex; the exit is recorded only once Codex has really ended.
+  // A stop request reaches the CLI; the exit is recorded only once the CLI has really ended.
   for (const signal of ["SIGTERM", "SIGHUP", "SIGINT"] as const) process.on(signal, () => child.kill("SIGTERM"));
   let buffered = "";
   child.stdout?.on("data", (chunk: Buffer) => {
@@ -400,7 +405,7 @@ function supervise(args: Record<string, string>): number {
     }
   });
   child.on("error", (error) => {
-    process.stdout.write(`dispatch-job: cannot run ${status.codex}: ${error.message}\n`);
+    process.stdout.write(`dispatch-job: cannot run ${status.claude ?? status.codex}: ${error.message}\n`);
     finish(127);
   });
   child.on("close", (code, signal) => finish(code ?? (signal ? 128 : 1)));
@@ -457,6 +462,11 @@ if (import.meta.main) {
   let code: number;
   if (!args) code = usage("arguments are --name value pairs");
   else if (args.token !== undefined && !TOKEN_PATTERN.test(args.token)) code = usage(`not a dispatch token: ${args.token}`);
+  else if (command === "supports-claude") {
+    print({ claude: true });
+    code = 0;
+  }
+  else if (command === "start-claude") code = start(args, true);
   else if (command === "start") code = start(args);
   else if (command === "show") code = show(args);
   else if (command === "fence") code = fence(args);
@@ -464,6 +474,6 @@ if (import.meta.main) {
   else if (command === "supervise") code = supervise(args);
   else if (command === "slots") code = slots(args);
   else code = usage(`unknown command ${command ?? "(none)"}`);
-  // The supervisor stays alive until Codex exits; every other command ends here.
+  // The supervisor stays alive until the CLI exits; every other command ends here.
   if (code !== -1) process.exit(code);
 }

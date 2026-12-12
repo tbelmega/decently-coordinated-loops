@@ -42,7 +42,7 @@ DCL uses the terms below with specific operational meanings across its skills, p
 - **Dropped state**: The terminal board state indicating that a work-stream was abandoned.
 - **Equality gate**: The publication check that proves an exported staged tree exactly matches the reviewed commit tree.
 - **Exact lease**: A compare-and-swap ref update that permits landing only while the integration ref still equals the expected commit.
-- **Executor**: How the dispatch program runs one kind of work (`build`, `verify`, `merge`): as a T3 Code thread on a lane, or as a Codex CLI job through the job launcher.
+- **Executor**: How the dispatch program runs one kind of work (`build`, `verify`, `merge`, `hunt`): as a T3 Code thread on a lane, or as a supervised CLI job. Claude Code supports all four kinds, Codex CLI supports item jobs only.
 - **Finalization**: Advisory review of a refined draft before it is presented to the owner for approval.
 - **Firing**: One complete periodic-dispatch cycle, including prior-obligation handling and substantive eligible work.
 - **Governance mode**: Review mode in which declared instruction-file changes are evaluated as proposed rules against an owner-approved spec.
@@ -53,9 +53,9 @@ DCL uses the terms below with specific operational meanings across its skills, p
 - **Inbox dump zone**: The intentionally unstructured section of `INBOX.md` where the owner records raw thoughts for later processing.
 - **Instruction file**: Or rule file. Executed prose, such as `AGENTS.md` or a skill, whose content directs agent behavior.
 - **Integrate or integrated**: To establish as a Git fact that a change is present on the project's integration branch, whether by ancestry, fast-forward, or the configured equivalence check. This does not imply creation of a merge commit.
-- **Job launcher**: `tools/dispatch-job.ts`, run on a worker from its own DCL clone; it starts a Codex CLI job, supervises it, and records it in a status file named after the claim token.
+- **Job launcher**: `tools/dispatch-job.ts`, run on a worker from its own DCL clone; it starts a Claude Code or Codex CLI job, supervises it, and records it in a status file named after the claim token.
 - **Land or landed**: A synonym for integrate or integrated. Retained where it is part of an existing command, configuration key, or persisted wording.
-- **Lane**: A named way for the dispatch program to run a T3 Code thread: one provider and model. Its name is the slot tool of the builds it runs.
+- **Lane**: A named provider and model. T3 uses both and Claude CLI uses the model. The lane name selects the worktree slots for builds and hunts.
 - **Linked spec**: The owner-approved specification used as the acceptance authority for a reviewed change range.
 - **Logical review round**: One numbered review cycle in an epoch, including reviewer passes, findings, dispositions, and required remediation.
 - **Mechanism defect**: A suspected failure in the review system itself that ordinary changes to the implementation cannot resolve.

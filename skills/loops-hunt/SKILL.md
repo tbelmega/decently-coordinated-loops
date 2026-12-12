@@ -95,7 +95,7 @@ Attended only; the owner watches.
 6. Run one firing (below) with the owner watching. `enabled: false` gates only scheduled
    starts, never this run. Log its outcome on the hunt's board item.
 7. Only then, and only once every dispatch host runs a DCL that knows the `hunt` kind (an
-   older one refuses the whole dispatch configuration), add `hunt` to a worker's `kinds` and
+   older one refuses the whole dispatch configuration), choose `dispatch.huntExecutor` (default `t3`, or `claude-cli` for Claude Code using the hunt lane model), add `hunt` to a worker's `kinds` and
    have the owner set `enabled` to true. Run `bun run dispatch plan` and confirm the hunt
    row names that worker and either starts or waits only for its interval; until it does,
    set `enabled` back to false.
@@ -103,7 +103,7 @@ Attended only; the owner watches.
 ## A firing: `/loops-hunt <project>`
 
 When central dispatch started you, its work message names the host, lane, slot and dispatch
-token; that token is the firing's token. If a dispatched thread's work does not arrive in the
+token; that token is the firing's token. A CLI job gets its work at launch. A stopped hunt never resumes. If a dispatched T3 thread's work does not arrive in the
 tick that started it, dispatch ends the entry and the next due firing handles the project. An attended firing makes its own,
 `attended-<date>-<4 random letters>`. You claim no board item.
 

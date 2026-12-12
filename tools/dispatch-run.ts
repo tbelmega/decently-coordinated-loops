@@ -84,7 +84,7 @@ import {
 } from "./dispatch-state.ts";
 import { readHuntState } from "./hunt/hunt-state.ts";
 import { remoteT3Starter, t3Starter, type ThreadStarter } from "./dispatch-t3.ts";
-import { checkoutExists, codexJobs, probeWorker, remoteIntegrationHead, remoteSlotRoom, type JobObservation } from "./dispatch-workers.ts";
+import { checkoutExists, workerJobs, probeWorker, remoteIntegrationHead, remoteSlotRoom, type JobObservation } from "./dispatch-workers.ts";
 import { formatSnapshotDate } from "./date.ts";
 import { acquireLock, refreshLock, releaseOwnLock } from "./lock.ts";
 import { isOpen, parseOutbox } from "./outbox.ts";
@@ -230,7 +230,7 @@ function localExecutablesProblem(root: string, dispatch: DispatchConfig, home: s
     if (worker.ssh !== undefined) return;
     const route = routeFor(worker, dispatch);
     const label = `dispatch.workers[${index}]`;
-    checks.push([`${label} t3 executable`, route.t3Bin], [`${label} codex executable`, route.codexBin], [`${label}.dclHome`, route.dclHome], [`${label}.shell`, route.shell]);
+    checks.push([`${label} t3 executable`, route.t3Bin], [`${label} codex executable`, route.codexBin], [`${label} claude executable`, route.claudeBin], [`${label}.dclHome`, route.dclHome], [`${label}.shell`, route.shell]);
   });
   for (const [label, bin] of checks) {
     const problem = bin === undefined ? null : localExecutableProblem(root, label, bin, home);
@@ -400,7 +400,7 @@ function lines(probed: Probed, state: DispatchState): string {
   const head = `WORKER ${view.worker.host} kinds=${view.worker.kinds.join(",")} slots=${used}/${view.worker.slots}`;
   if (!view.probe) return `${head} unreachable${probed.detail ? ` (${probed.detail})` : ""}`;
   const repos = [...view.probe.repos].sort().join(",") || "none";
-  return `${head} reachable repos=${repos} launcher=${view.probe.launcher ? "yes" : "no"} codex=${view.probe.codex ? "yes" : "no"}${view.t3Down ? " t3=down" : ""}`;
+  return `${head} reachable repos=${repos} launcher=${view.probe.launcher ? "yes" : "no"} codex=${view.probe.codex ? "yes" : "no"}${view.probe.claude === undefined ? "" : ` claude=${view.probe.claude ? "yes" : "no"}`}${view.t3Down ? " t3=down" : ""}`;
 }
 
 type Context = PlanContext & { board: Board };
@@ -591,13 +591,13 @@ function observeThread(session: Session, entry: DispatchEntry): ThreadObservatio
 /** A job still `starting` is looked up with `fence`, so "no such job" stays true: a start
  * request still on its way refuses when it arrives. */
 function observeJob(session: Session, entry: DispatchEntry): JobObservation {
-  const jobs = codexJobs(session.remote, entry.route!);
+  const jobs = workerJobs(session.remote, entry.route!);
   return entry.phase === "starting" ? jobs.fence(entry.token) : jobs.show(entry.token);
 }
 
 /** The same lookup, read-only, for plan and status. */
 function peekJob(session: Session, entry: DispatchEntry): JobObservation {
-  return codexJobs(session.remote, entry.route!).show(entry.token);
+  return workerJobs(session.remote, entry.route!).show(entry.token);
 }
 
 /** Why a hunt entry that has not had its work must not get it now, from the configuration and
@@ -616,12 +616,21 @@ function huntUnauthorized(session: Session, entry: DispatchEntry): string | null
 function decide(session: Session, entry: DispatchEntry, readOnly = false, startedThisTick = false): ObserveDecision {
   // A hunt claims no item, so no item file is read for it.
   if (entry.kind === "hunt") {
+    if (isJob(entry)) {
+      const job = readOnly ? peekJob(session, entry) : observeJob(session, entry);
+      if (job.kind === "unreachable") return { action: "unreachable" };
+      if (job.kind === "none") return { action: "release", reason: "the hunt job is absent" };
+      entry.jobLog = job.job.log;
+      if (entry.phase === "starting") return { action: "adopt", threadId: entry.token };
+      if (job.job.alive) return { action: "keep", note: "running" };
+      return { action: "drop", reason: "the hunt job ended", result: job.job.exitCode === 0 ? "completed" : "interrupted" };
+    }
     const unsent = startedThisTick && (entry.phase === "starting" || entry.phase === "started");
     const thread = observeThread(session, entry);
     return decideHuntObservation({ entry, thread, mode: session.dispatch.t3.mode, startedThisTick, unauthorized: unsent ? huntUnauthorized(session, entry) : null });
   }
   const item = observeItem(session.deps.root, entry.slug);
-  if (entry.executor === "codex-cli") {
+  if (isJob(entry)) {
     const job = readOnly ? peekJob(session, entry) : observeJob(session, entry);
     if (job.kind === "job") entry.jobLog = job.job.log;
     return decideJobObservation({ entry, item, job });
@@ -648,14 +657,18 @@ function describe(decision: ObserveDecision): string {
   }
 }
 
-/** The default log location of a Codex job, for an entry whose launcher never reported one. */
+/** The default log location of a CLI job, for an entry whose launcher never reported one. */
 function defaultJobLog(token: string): string {
   return `~/.local/state/dcl/jobs/${token}.log`;
 }
 
+function isJob(entry: DispatchEntry): boolean {
+  return entry.executor === "codex-cli" || entry.executor === "claude-cli";
+}
+
 function parked(entry: DispatchEntry): ParkedJob {
-  if (entry.executor !== "codex-cli") return { kind: "thread", title: entry.title };
-  return { kind: "codex-job", token: entry.token, worker: entry.worker!, log: entry.jobLog ?? defaultJobLog(entry.token) };
+  if (!isJob(entry)) return { kind: "thread", title: entry.title };
+  return { kind: entry.executor === "claude-cli" ? "claude-job" : "codex-job", token: entry.token, worker: entry.worker!, log: entry.jobLog ?? defaultJobLog(entry.token) };
 }
 
 function where(entry: DispatchEntry): string {
@@ -1515,8 +1528,8 @@ class Tick {
   }
 
   private resume(entry: DispatchEntry): void {
-    if (entry.executor === "codex-cli") {
-      const resumed = codexJobs(this.session.remote, entry.route!).resume(entry.token);
+    if (isJob(entry)) {
+      const resumed = workerJobs(this.session.remote, entry.route!).resume(entry.token);
       if (!resumed.ok && !resumed.reached) {
         this.unreachable(entry, resumed.detail);
         return;
@@ -1570,10 +1583,10 @@ class Tick {
         case "keep":
           return;
         case "unreachable":
-          this.unreachable(entry, entry.executor === "codex-cli" ? "the worker does not answer" : "T3 Code does not answer");
+          this.unreachable(entry, isJob(entry) ? "the worker does not answer" : "T3 Code does not answer");
           return;
         case "adopt":
-          if (entry.executor === "codex-cli") entry.phase = "running";
+          if (isJob(entry)) entry.phase = "running";
           else {
             entry.threadId = decision.threadId;
             entry.phase = "started";
@@ -1680,7 +1693,7 @@ class Tick {
       lane: row.lane!,
       token,
       worker: worker.host,
-      executor: "t3",
+      executor: row.executor!.type,
       route: routeFor(worker, this.dispatch),
       threadProject: repoOf(this.session.config, row.project)!,
       slot: row.checkout!,
@@ -1701,7 +1714,17 @@ class Tick {
     this.save();
     this.pendingJournal.push(this.claimedEventOf(entry));
     this.deps.out(`HUNT ${row.project} worker=${worker.host} lane=${entry.lane} slot=${entry.slot} token=${token}`);
-    this.startThread(entry);
+    if (isJob(entry)) {
+      // A CLI launch delivers the prompt immediately. Refresh before sending it.
+      if (!this.refresh(entry) || !this.reload()) return false;
+      const problem = huntUnauthorized(this.session, entry);
+      if (problem) {
+        this.release(entry, problem);
+        return false;
+      }
+      entry.cwd = entry.threadProject;
+    }
+    this.start(entry);
     return this.stopReason === null;
   }
 
@@ -1710,6 +1733,7 @@ class Tick {
     if (behind) return "the clone could not be fast-forwarded to the pushed claim";
     if (!this.reload()) return "the fetched configuration no longer allows starts";
     if (readControl(this.deps.root).paused) return "central dispatch was paused";
+    if (entry.kind !== "hunt" && this.dispatch.executors[entry.kind].type !== entry.executor) return "the executor changed after the claim";
     const item = observeItem(this.deps.root, entry.slug);
     if (item.location !== "items" || activeClaimToken(item.text) !== entry.token) return "the claim is no longer the item's active claim";
     const snoozed = snoozeProblem(item.item, this.deps.now());
@@ -1723,7 +1747,7 @@ class Tick {
     const others: DispatchState = { ...this.state, entries: this.state.entries.filter((e) => e.token !== entry.token) };
     const rows = this.plan(readControl(this.deps.root), others);
     const row = rows.find((r) => r.slug === entry.slug);
-    if (!row?.start || row.worker !== entry.worker || row.kind !== entry.kind || row.lane !== entry.lane) return null;
+    if (!row?.start || row.worker !== entry.worker || row.kind !== entry.kind || row.lane !== entry.lane || row.executor?.type !== entry.executor) return null;
     const worker = this.dispatch.workers.find((w) => w.host === entry.worker);
     if (!worker || !sameRoute(routeFor(worker, this.dispatch), entry.route!)) return null;
 
@@ -1752,7 +1776,7 @@ class Tick {
     entry.wrote = wrote;
     entry.claimed = readClaimFields(after);
     entry.claimState = after.state;
-    if (entry.executor === "codex-cli") entry.cwd = entry.kind === "merge" ? mergeCheckout(after, this.session.config) : repoOf(this.session.config, entry.project)!;
+    if (isJob(entry)) entry.cwd = entry.kind === "merge" ? mergeCheckout(after, this.session.config) : repoOf(this.session.config, entry.project)!;
     else entry.threadProject = repoOf(this.session.config, entry.project)!;
     // Saved before the push, so recovery after a crash can still restore what the claim replaced.
     this.save();
@@ -1760,23 +1784,22 @@ class Tick {
   }
 
   private start(entry: DispatchEntry): void {
-    if (entry.executor === "codex-cli") this.startJob(entry);
+    if (isJob(entry)) this.startJob(entry);
     else this.startThread(entry);
   }
 
   private startJob(entry: DispatchEntry): void {
-    if (entry.kind === "hunt") throw new Error("a hunt runs as a T3 thread, never as a Codex job");
-    const executor = this.dispatch.executors[entry.kind];
-    const model = executor.type === "codex-cli" ? executor.model : "";
-    const jobs = codexJobs(this.session.remote, entry.route!);
+    const executor = entry.kind === "hunt" ? undefined : this.dispatch.executors[entry.kind];
+    const model = executor?.type === "codex-cli" ? executor.model : this.dispatch.lanes.find(l => l.name === entry.lane)!.model;
+    const jobs = workerJobs(this.session.remote, entry.route!);
     entry.startAttempted = true;
     this.save();
-    const started = jobs.start({ token: entry.token, cwd: entry.cwd!, model, prompt: this.workText(entry) });
+    const started = jobs.start({ claude: entry.executor === "claude-cli", token: entry.token, cwd: entry.cwd!, model, prompt: this.workText(entry) });
     if (started.ok) {
       entry.phase = "running";
       if (started.job.found) entry.jobLog = started.job.log;
       this.save();
-      this.deps.out(`STARTED ${entry.slug} worker=${entry.worker} executor=codex-cli job=${entry.token}`);
+      this.deps.out(`STARTED ${entry.slug} worker=${entry.worker} executor=${entry.executor} job=${entry.token}`);
       return;
     }
     const shown = jobs.fence(entry.token);
@@ -1784,7 +1807,7 @@ class Tick {
       entry.phase = "running";
       entry.jobLog = shown.job.log;
       this.save();
-      this.deps.out(`STARTED ${entry.slug} worker=${entry.worker} executor=codex-cli job=${entry.token} (found by its token)`);
+      this.deps.out(`STARTED ${entry.slug} worker=${entry.worker} executor=${entry.executor} job=${entry.token} (found by its token)`);
       return;
     }
     if (shown.kind === "unreachable") {
@@ -1882,7 +1905,7 @@ export function runTick(deps: RunDeps, opts: { host?: string; init?: boolean }):
     if (!state) {
       if (!opts.init) {
         deps.out(
-          `ERROR=no state file at ${deps.statePath}: without it the program cannot count its live jobs. Look in T3 Code on each worker for threads whose title ends with a claim tag such as [d-1a2b3c4d], and in ~/.local/state/dcl/jobs on each worker for Codex jobs, then run tick --init.`,
+          `ERROR=no state file at ${deps.statePath}: without it the program cannot count its live jobs. Look in T3 Code on each worker for threads whose title ends with a claim tag such as [d-1a2b3c4d], and in ~/.local/state/dcl/jobs on each worker for CLI jobs, then run tick --init.`,
         );
         return 2;
       }
@@ -2055,16 +2078,8 @@ export function runStatus(deps: RunDeps): number {
   deps.out(`STATE=${stored.entries.length} dispatched`);
   legacyLine(deps, stored);
   for (const entry of stored.entries) {
-    if (entry.kind === "hunt") {
-      deps.out(
-        `HUNT ${entry.project} ${where(entry)} lane=${entry.lane} slot=${entry.slot ?? "-"} phase=${entry.phase} thread=${entry.threadId ?? "-"} thread-status=${threadStatus(observeThread(session, entry))} started=${entry.claimedAt} token=${entry.token}`,
-      );
-      continue;
-    }
-    const item = observeItem(deps.root, entry.slug);
-    const itemState = item.location === "items" ? item.item.state : "not active";
     let run: string;
-    if (entry.executor === "codex-cli") {
+    if (isJob(entry)) {
       const job = peekJob(session, entry);
       const jobText =
         job.kind === "job"
@@ -2075,6 +2090,12 @@ export function runStatus(deps: RunDeps): number {
     } else {
       run = `thread=${entry.threadId ?? "-"} thread-status=${threadStatus(observeThread(session, entry))}`;
     }
+    if (entry.kind === "hunt") {
+      deps.out(`HUNT ${entry.project} ${where(entry)} lane=${entry.lane} slot=${entry.slot ?? "-"} phase=${entry.phase} ${run} started=${entry.claimedAt} token=${entry.token}`);
+      continue;
+    }
+    const item = observeItem(deps.root, entry.slug);
+    const itemState = item.location === "items" ? item.item.state : "not active";
     deps.out(`ITEM ${entry.slug} kind=${entry.kind} ${where(entry)} lane=${entry.lane} phase=${entry.phase} ${run} item-state=${itemState} token=${entry.token}`);
   }
   const now = deps.now().getTime();

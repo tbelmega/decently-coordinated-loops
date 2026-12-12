@@ -78,9 +78,9 @@ export type Eligibility = { kind: DispatchKind } | { skip: string };
 
 const KIND_RANK: Record<string, number> = { verify: 0, merge: 1, hunt: 2, "build:spec-filed": 3, "build:idea": 4 };
 
-/** The slot tool and claim assignee of an executor: the T3 lane, or "codex". */
+/** The slot tool and claim assignee of an executor: the configured lane, or "codex". */
 export function executorLane(executor: DispatchExecutor): string {
-  return executor.type === "t3" ? executor.lane : "codex";
+  return executor.type === "codex-cli" ? "codex" : executor.lane;
 }
 
 /** The item kinds whose executor uses `lane` as its slot tool: a hunt on that lane would
@@ -194,6 +194,7 @@ function cheapProblem(view: WorkerView, project: string, kind: DispatchKind, exe
   if (until && Date.parse(until) > ctx.now.getTime()) return `cooling down until ${until}`;
   if (used >= worker.slots) return `no free slot (${used} of ${worker.slots})`;
   if (!probe.repos.has(project)) return `no ${project} repo`;
+  if (executor.type === "claude-cli" && !(probe.launcher && probe.claude)) return "claude-cli not ready (check the launcher and Claude login)";
   if (executor.type === "codex-cli" && !(probe.launcher && probe.codex)) return `codex-cli not ready (${probe.launcher ? "codex does not answer" : "no job launcher"})`;
   if (executor.type === "t3" && view.t3Down) return "t3 not ready";
   return null;
@@ -288,7 +289,7 @@ function huntCandidates(ctx: PlanContext): { eligible: Candidate[]; ineligible: 
       skip(`hunt not set up (no hunt/${project}.json)`);
       continue;
     }
-    const candidate: Candidate = { slug, project, kind: "hunt", executor: { type: "t3", lane: block.lane }, rankKey: "hunt", updated: "" };
+    const candidate: Candidate = { slug, project, kind: "hunt", executor: { type: dispatch.huntExecutor ?? "t3", lane: block.lane }, rankKey: "hunt", updated: "" };
     const wait = huntWait(project, block, state, ctx);
     if (wait) candidate.wait = wait;
     eligible.push(candidate);
@@ -590,12 +591,13 @@ export function huntStartProblem(entry: DispatchEntry, config: LoopsConfig, cont
   const worker = dispatch.workers.find((w) => w.host === entry.worker);
   if (!worker?.kinds.includes("hunt")) return `worker ${entry.worker ?? "-"} no longer takes hunts`;
   if (!dispatch.lanes.some((lane) => lane.name === entry.lane)) return `lane ${entry.lane} is no longer configured`;
+  if ((dispatch.huntExecutor ?? "t3") !== (entry.executor ?? "t3")) return "the hunt executor changed";
   if (block.lane !== entry.lane) return `the hunt now runs on lane ${block.lane}, not ${entry.lane}`;
   const sharing = laneSharers(dispatch, entry.lane);
   if (sharing.length) return `lane ${entry.lane} is shared with ${sharing.join(", ")}; a hunt needs a lane of its own`;
   const route = routeFor(worker, dispatch);
   const stored = entry.route;
-  const fields = ["host", "ssh", "shell", "t3Bin", "codexBin", "dclHome"] as const;
+  const fields = ["host", "ssh", "shell", "t3Bin", "codexBin", "claudeBin", "dclHome"] as const;
   if (!stored || fields.some((field) => route[field] !== stored[field])) {
     return `worker ${worker.host} is now reached another way than when the thread was started`;
   }
@@ -637,7 +639,7 @@ export interface JobObserveInput {
   job: JobObservation;
 }
 
-/** What observing one dispatched Codex job leads to: the observe table, with the launcher's
+/** What observing one dispatched CLI job leads to: the observe table, with the launcher's
  * status file in place of the thread. Alive is running; exited or a dead supervisor is
  * stopped. A stopped job resumes once, and only with a session id to resume. */
 export function decideJobObservation(input: JobObserveInput): ObserveDecision {
@@ -657,8 +659,9 @@ export function decideJobObservation(input: JobObserveInput): ObserveDecision {
   if (ended) return { action: "drop", reason: ended };
   if (endedOnPurpose(entry, item)) return { action: "drop", reason: "the job ended on purpose" };
   if (!job.job.sessionId) {
-    const why = job.job.logTail || `exit ${job.job.exitCode ?? "unknown"}`;
-    return parkOrDrop(entry, item, `the Codex job stopped before it reported a session (${why})`);
+    // Keep Claude output in its private log, including errors before the session starts.
+    const why = (entry.executor !== "claude-cli" && job.job.logTail) || `exit ${job.job.exitCode ?? "unknown"}`;
+    return parkOrDrop(entry, item, `the ${entry.executor === "claude-cli" ? "Claude" : "Codex"} job stopped before it reported a session (${why})`);
   }
   // The worker counts resumes too: a resume whose reply was lost still used the one allowed.
   const resumes = Math.max(entry.resumes, job.job.resumes);

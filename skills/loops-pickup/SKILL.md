@@ -189,7 +189,7 @@ unrun check; you never deploy.
 
 ## Dispatched item
 
-A thread or Codex CLI job started by central dispatch on a worker host (the dispatch
+A thread or Claude Code or Codex CLI job started by central dispatch on a worker host (the dispatch
 program, `bun run dispatch`; see loops-dispatch → Central dispatch) is handed one item it
 has already claimed, named in its work message with a kind (`verify`, `merge` or
 `build`), host, lane, and claim token. Such a job:
@@ -216,7 +216,7 @@ has already claimed, named in its work message with a kind (`verify`, `merge` or
 - whenever it ends without changing the item's state (a `verify` hold, for example),
   appends a log line that says why and ends with `(dispatch <token>)`. Without that line
   the program takes a stopped job for an interrupted one and sends it a "continue" (a
-  Codex job is resumed in its session);
+  CLI job is resumed in its session);
 - sets no snooze when it ends in a hold or parks the item: the program writes
   `snoozed-until` (and, for a park, `snoozed-from`) at cleanup and takes the item up again
   when it ends.
