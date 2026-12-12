@@ -194,9 +194,33 @@ describe("planWatch", () => {
     const text = blocked.state.events[1]!.text!;
     expect(text).toStartWith("Agent cannot fix autonomously, waiting for pick up by human engineer for attended session.");
     expect(text).toContain("What failed: x");
-    expect(text).toContain("password=[redacted] in the log");
+    expect(text).toContain("password=[redacted]");
+    expect(text).not.toContain("hunter2");
     expect(blocked.state.open.length).toBe(1);
     expect(planWatch(input([], { state: blocked.state }, { [slug]: view })).state.events.length).toBe(2);
+  });
+
+  test("a hand-off summary with CRLF, blank-line or pre-delimiter newline credential values never leaks in any emitted part", () => {
+    const state = afterFiling(red("1", A));
+    const slug = state.open[0]!.slug;
+    const summary = [
+      '{\r\n  "password":\r\n    "synthetic-crlf-secret"\r\n}',
+      '{\n  "password"\n  : "synthetic-precolon-lf",\n  "secret"\r\n  : "synthetic-precolon-crlf",\n  "token": "synthetic-json-token"\n}',
+      "password:\r\n  synthetic-crlf-bare",
+      "password:\n\n  synthetic-blankline-secret",
+    ].join("\r\n\r\n");
+    const view: ItemView = { state: "blocked", started: true, handling: { decision: "handoff", summary } };
+    const blocked = planWatch(input([], { state }, { [slug]: view }));
+    const parts = eventParts(blocked.state.events[1]!);
+    expect(parts.length).toBeGreaterThan(0);
+    for (const part of parts) {
+      expect(part.text).not.toContain("synthetic-crlf-secret");
+      expect(part.text).not.toContain("synthetic-precolon-lf");
+      expect(part.text).not.toContain("synthetic-precolon-crlf");
+      expect(part.text).not.toContain("synthetic-json-token");
+      expect(part.text).not.toContain("synthetic-crlf-bare");
+      expect(part.text).not.toContain("synthetic-blankline-secret");
+    }
   });
 
   test("a hand-off without a summary uses the item's next step", () => {

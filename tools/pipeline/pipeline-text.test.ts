@@ -5,15 +5,16 @@ describe("redact", () => {
   test.each([
     ["key AKIAABCDEFGHIJKLMNOP used", "key [redacted] used"],
     ["slack xoxb-1234-5678-abcdefghij here", "slack [redacted] here"],
-    ["Authorization: Bearer abc.def-ghi_123456", "Authorization: Bearer [redacted]"],
-    ["password=hunter2 next", "password=[redacted] next"],
+    ["Authorization: Bearer abc.def-ghi_123456", "Authorization: [redacted]"],
+    ["sent Bearer abc.def-ghi_123456 twice", "sent Bearer [redacted] twice"],
+    ["password=hunter2 next", "password=[redacted]"],
     ["API_KEY: sk-live-abcdef", "API_KEY: [redacted]"],
     ["clone https://user:pa55@github.com/x/y", "clone https://[redacted]@github.com/x/y"],
     ["token ghp_abcdefghijklmnopqrstuvwxyz0123456789", "token [redacted]"],
-    ['{"password":"example-password-123","ok":1}', '{"password":[redacted],"ok":1}'],
-    ['{"token": "synthetic-private-token"}', '{"token": [redacted]}'],
-    ["{'secret': 'a\\'b'}", "{'secret': [redacted]}"],
-    ['client_secret="x y z" rest', 'client_secret=[redacted] rest'],
+    ['{"password":"example-password-123","ok":1}', '{"password":[redacted]'],
+    ['{"token": "synthetic-private-token"}', '{"token": [redacted]'],
+    ["{'secret': 'a\\'b'}", "{'secret': [redacted]"],
+    ['client_secret="x y z" rest', 'client_secret=[redacted]'],
     ["log https://example-token-123@ci.example/log", "log https://[redacted]@ci.example/log"],
     ["-----BEGIN RSA PRIVATE KEY-----\nMIIE\n-----END RSA PRIVATE KEY-----", "[redacted]"],
   ])("%s", (input, output) => {
@@ -63,8 +64,40 @@ describe("redact, shapes around the plain ones", () => {
     ["a URL password containing @", "https://u:p@LEAK@host/x"],
     ["a private key block cut off before its end", "-----BEGIN PRIVATE KEY-----\nLEAK\ncut"],
     ["basic authorization", "Authorization: Basic LEAKLEAKLEAK"],
+    ["another authorization scheme", "authorization: token LEAK"],
+    ["a cookie", "Set-Cookie: session=LEAK; Path=/"],
+    ["an escaped quote inside serialized JSON", JSON.stringify({ message: JSON.stringify({ password: 'prefix" LEAK' }) })],
+    ["twice serialized JSON", JSON.stringify(JSON.stringify({ password: 'prefix" tail LEAK' }))],
+    ["a quoted value over several lines", 'password="prefix\nLEAK\nLEAK" rest'],
+    ["a quoted value over several lines, cut off", 'password="prefix\nLEAK'],
+    ["a triple-quoted value", 'password = """\nLEAK\n"""'],
+    ["a YAML block value", "password: |\n  LEAK\n\n  LEAK\nnext: ok"],
+    ["a value on the next line", '"password":\n  "LEAK"'],
+    ["a JSON value after CRLF", '{\r\n  "password":\r\n    "LEAK"\r\n}'],
+    ["a bare value after CRLF", "password:\r\n  LEAK"],
+    ["a value after blank lines", "password:\n\n  LEAK"],
+    ["a value after CRLF blank lines", '"password":\r\n\r\n  "LEAK"'],
+    ["a newline before the colon", '{\n  "password"\n  : "LEAK"\n}'],
+    ["a CRLF before the colon", '{\r\n  "password"\r\n  : "LEAK"\r\n}'],
+    ["a continued line", "password=abc\\\nLEAK"],
+    ["a CRLF continued line", "password=abc\\\r\nLEAK"],
+    ["a CRLF YAML block value", "password: |\r\n  LEAK\r\n\r\n  LEAK\r\nnext: ok"],
+    ["a passphrase with spaces", "password: correct horse LEAK"],
+    ["a command-line flag", "deploy --db-password LEAK --verbose"],
+    ["a list", '"tokens": ["LEAK", "LEAK"]'],
+    ["a list over several lines", '"tokens": [\n  "LEAK",\n  "LEAK"\n]'],
+    ["a nested list over several lines", '"tokens": [\n  ["a"],\n  ["LEAK"]\n]'],
   ];
   for (const [name, text] of cases) test(name, () => expect(redact(text)).not.toContain("LEAK"));
+
+  test("the lines around a credential stay", () => {
+    expect(redact('before\npassword="x"\nafter')).toBe("before\npassword=[redacted]\nafter");
+    expect(redact("token: |\n  x\n  y\nnext: ok")).toBe("token: [redacted]\nnext: ok");
+  });
+
+  test("redacting twice changes nothing more", () => {
+    for (const [, text] of cases) expect(redact(redact(text))).toBe(redact(text));
+  });
 
   test("words that only resemble a field stay", () => {
     for (const text of ["token_count 5", "the secret is out", "a basic misunderstanding", "passwordless: yes"]) expect(redact(text)).toBe(text);
