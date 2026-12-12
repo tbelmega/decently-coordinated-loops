@@ -84,6 +84,114 @@ describe("cli-hunt-slack", () => {
     await expect(run("find", "--marker", "hunt-status: t1", "--since", "2026-02-30")).rejects.toThrow("--since");
   });
 
+  test("day returns the existing daily thread timestamp without posting again", async () => {
+    const { run, bodies } = setup([
+      me,
+      { ok: true, messages: [{ ts: "1700000000.000200", user: "UBOT0001", text: "Bug hunt log - 2026-12-06\n\nhunt-day: 2026-12-06" }] },
+    ]);
+    expect(await run("day", "--date", "2026-12-06")).toBe("1700000000.000200");
+    expect(bodies).toHaveLength(2);
+    expect(bodies[1]!.get("oldest")).toBe(String(Date.UTC(2026, 11, 5) / 1000));
+  });
+
+  test("day posts a new daily thread when none exists for that date", async () => {
+    const { run, bodies } = setup([
+      me,
+      { ok: true, messages: [] },
+      { ok: true, ts: "1700000000.000300" },
+      me,
+      { ok: true, messages: [{ ts: "1700000000.000300", user: "UBOT0001", text: "Bug hunt log - 2026-12-06\n\nhunt-day: 2026-12-06" }] },
+    ]);
+    expect(await run("day", "--date", "2026-12-06")).toBe("1700000000.000300");
+    expect(bodies).toHaveLength(5);
+    expect(bodies[2]!.get("text")).toBe("Bug hunt log - 2026-12-06\n\nhunt-day: 2026-12-06");
+    expect(bodies[2]!.get("thread_ts")).toBeNull();
+  });
+
+  test("concurrent day calls converge on the oldest parent and delete the duplicate", async () => {
+    const dataRepo = mkdtempSync(join(tmpdir(), "loops-hunt-slack-"));
+    const tokenFile = join(dataRepo, "token");
+    writeFileSync(tokenFile, "xoxb-1-secret", { mode: 0o600 });
+    writeFileSync(
+      join(dataRepo, "loops.json"),
+      JSON.stringify({
+        trackers: { board: { kind: "github-projects", workspace: "Org/app", team: "1", statusMap: { "in-progress": "In progress" } } },
+        projects: { app: { repo: dataRepo, tracker: "board" } },
+        hunt: { app: { lane: "hunt", issues: { github: "Org/app" }, trusted: { slack: ["U0000001"] }, slack: { channel: "C0123456", tokenFile } } },
+      }),
+    );
+    const messages: { ts: string; user: string; text: string }[] = [];
+    const deleted: string[] = [];
+    let initialReads = 0;
+    let releaseInitialReads!: () => void;
+    const bothRead = new Promise<void>((resolve) => {
+      releaseInitialReads = resolve;
+    });
+    let nextSeq = 1;
+    const fetcher: SlackFetch = async (url, init) => {
+      const method = url.replace("https://slack.com/api/", "");
+      const params = new URLSearchParams(String(init.body));
+      if (method === "auth.test") return Response.json(me);
+      if (method === "conversations.history") {
+        if (messages.length === 0) {
+          initialReads++;
+          if (initialReads === 2) releaseInitialReads();
+          await bothRead;
+        }
+        return Response.json({ ok: true, messages: [...messages] });
+      }
+      if (method === "chat.postMessage") {
+        const ts = `1700000000.00000${nextSeq++}`;
+        messages.push({ ts, user: "UBOT0001", text: params.get("text") ?? "" });
+        return Response.json({ ok: true, ts });
+      }
+      if (method === "chat.delete") {
+        const ts = params.get("ts") ?? "";
+        deleted.push(ts);
+        return Response.json({ ok: true });
+      }
+      throw new Error(`unexpected ${method}`);
+    };
+    const invoke = async () => {
+      const lines: string[] = [];
+      await runHuntSlack(["day", "--date", "2026-12-06", "--project", "app", "--data-repo", dataRepo], {
+        out: (line) => lines.push(line),
+        home: "/nonexistent",
+        fetcher,
+      });
+      return lines.join("\n");
+    };
+    const [first, second] = await Promise.all([invoke(), invoke()]);
+    expect(first).toBe("1700000000.000001");
+    expect(second).toBe("1700000000.000001");
+    expect(deleted).toEqual(["1700000000.000002"]);
+  });
+
+  test("day still returns the winning timestamp if deleting a losing duplicate fails", async () => {
+    const { run } = setup([
+      me,
+      { ok: true, messages: [] },
+      { ok: true, ts: "1700000000.000300" },
+      me,
+      {
+        ok: true,
+        messages: [
+          { ts: "1700000000.000200", user: "UBOT0001", text: "Bug hunt log - 2026-12-06\n\nhunt-day: 2026-12-06" },
+          { ts: "1700000000.000300", user: "UBOT0001", text: "Bug hunt log - 2026-12-06\n\nhunt-day: 2026-12-06" },
+        ],
+      },
+      { ok: false, error: "message_not_found" },
+    ]);
+    expect(await run("day", "--date", "2026-12-06")).toBe("1700000000.000200");
+  });
+
+  test("day refuses a missing or malformed date", async () => {
+    const { run } = setup([]);
+    await expect(run("day")).rejects.toThrow("--date is required");
+    await expect(run("day", "--date", "today")).rejects.toThrow("--date");
+    await expect(run("day", "--date", "2026-02-30")).rejects.toThrow("--date");
+  });
+
   test("every command refuses a project without a slack block", async () => {
     const { run } = setup([], false);
     await expect(run("check")).rejects.toThrow("hunt.app has no slack block");

@@ -392,10 +392,12 @@ day." Not: "Rescheduling does not invalidate the cached reminder payload."
 Only for a project with a `slack` block. Slack never holds up the hunt: when a call fails, note
 it in `--refs` and go on.
 
-**Sending.** Write the text to a file with your file-writing tool, in the tone of Writing,
-starting with `Posted by the bug-hunt agent.`, then `$SLACK post --text-file <file> --marker
-"<marker>"` (add `--thread <ts>` for a reply); it prints the message's timestamp. Except for
-the status, each send is a checkpoint on the message's ledger cell:
+**Sending.** Write the text to a file with your file-writing tool, in the tone of Writing
+(without the `Filed by...` or `Posted by...` opening line: the Slack bot's own identity already
+names the sender), then `$SLACK post --text-file <file> --marker "<marker>"` (add `--thread
+<ts>` for a reply); it prints the message's timestamp. `$SLACK day --date <yyyy-mm-dd>` finds
+or starts that day's top-level status thread (`Bug hunt log - <yyyy-mm-dd>`) and prints its
+timestamp. Except for the status, each send is a checkpoint on the message's ledger cell:
 
 - **Empty cell, message due:** set it to `posting <date>`, commit and push, post, set it to the
   timestamp, commit and push. If the call fails, leave it at `posting <date>`.
@@ -413,18 +415,23 @@ firing that publishes or asks them.
 | Fix | `Merged` is set and `Slack ts` holds a timestamp | its thread | `hunt-fix: <item>` | Findings, `Slack fix` |
 | Question | its row exists | channel | `hunt-question: <question id>` | Open questions, `Slack ts` |
 | Reminder | 7 days after `Asked`, `Slack ts` holds a timestamp and `Outbox entry` is empty | its thread | `hunt-reminder: <question id>` | Open questions, `Reminded` |
-| Status | once per firing, before `record` | channel | `hunt-status: <token>` | none |
+| Status | once per firing, before `record` | daily thread | `hunt-status: <token>` | none |
 
-- **Finding:** the plain part of the issue, without "For developers", and the issue's URL.
-- **Fix:** the same words as the fix comment on the issue.
+- **Finding:** the plain part of the issue, without "Filed by..." or "For developers", and the issue's URL. Only P0/P1 findings and open questions go top-level to the channel.
+- **Fix:** the same words as the fix comment on the issue, without "Filed by...".
 - **Question:** the observed behavior, the possible expectation and its source, and "Is this a
   bug, or is it intended? Please answer in this thread."
-- **Status:** one to three sentences: which part of the product the hunt looked at, in words the
-  team uses, and the result, also when it found nothing or the brake is on. Name only bugs that
-  have an issue; give waiting candidates and minor findings as numbers. A firing that ended
-  because another one holds the marker posts none. Always `$SLACK find` its marker
-  first (`--since` the firing's date) and post only on `none`, so a resumed firing does not post
-  twice; if `find` or the post fails, go on without a status. Pass `--refs "slack <ts>"`.
+- **Status:** a concise heartbeat reply in the day's status thread, including when nothing was
+  found or the brake is on. Start with `Area of review - <Project> / <area>: <result>.` using
+  the product name and area name the team uses (e.g. `Area of review - Daybook / Report details
+  page: No issues found.`); when no area was searched (brake on or only queue worked), omit the
+  area (`Area of review - <Project>: <result>.`). Name only bugs that have an issue; give
+  waiting candidates and minor findings as numbers. A firing that ended because another one
+  holds the marker posts none. First run `$SLACK day --date <firing date>` to get the daily
+  thread timestamp, then `$SLACK find --marker "hunt-status: <token>" --since <firing date>
+  --thread <daily ts>`, and post with `--thread <daily ts>` only on `none`, so a resumed firing
+  does not post twice; if `day`, `find` or `post` fails, go on without a status. Pass `--refs
+  "slack <ts>"`.
 
 **Reading.** `$SLACK read --thread <Slack ts> --after <Replies read to>` (no `--after` while that
 cell is empty) prints replies as JSON, with `trusted` set from `trusted.slack` by user ID. Apply

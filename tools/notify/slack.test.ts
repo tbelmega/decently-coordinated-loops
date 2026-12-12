@@ -70,6 +70,21 @@ describe("post", () => {
   });
 });
 
+describe("delete", () => {
+  test("deletes a channel message by timestamp", async () => {
+    const { slack, calls } = client([{ ok: true }]);
+    await slack.delete("1700000000.000100");
+    expect(calls[0]!.method).toBe("chat.delete");
+    expect(calls[0]!.params).toEqual({ channel: CHANNEL, ts: "1700000000.000100" });
+  });
+
+  test("refuses a non-timestamp without calling Slack", async () => {
+    const { slack, calls } = client([]);
+    await expect(slack.delete("not-a-ts")).rejects.toThrow("not a Slack timestamp");
+    expect(calls).toEqual([]);
+  });
+});
+
 describe("errors", () => {
   test("names the method and Slack's error code", async () => {
     const { slack } = client([{ ok: false, error: "not_in_channel" }]);

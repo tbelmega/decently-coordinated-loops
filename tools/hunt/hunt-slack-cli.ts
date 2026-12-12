@@ -16,6 +16,7 @@ export const USAGE = `usage: bun cli-hunt-slack.ts <command> --project <name> --
   find --marker <marker> --since <yyyy-mm-dd> [--thread <ts>]
                              print the timestamp of the bot's own message ending with the
                              marker, or "none"
+  day --date <yyyy-mm-dd>    find or start that day's status thread and print its timestamp
   read --thread <ts> [--after <ts>]
                              print the thread's replies, newer than <after>, as JSON`;
 
@@ -33,6 +34,7 @@ const OPTIONS = {
   "text-file": { type: "string" },
   marker: { type: "string" },
   since: { type: "string" },
+  date: { type: "string" },
   thread: { type: "string" },
   after: { type: "string" },
 } as const;
@@ -46,16 +48,16 @@ function parse(argv: string[]) {
 }
 
 /** The start of the day before `day`, in seconds: wide enough for any time zone. */
-function dayBefore(day: string): string {
+function dayBefore(day: string, flag: string): string {
   const time = /^\d{4}-\d{2}-\d{2}$/.test(day) ? Date.parse(`${day}T00:00:00Z`) : NaN;
   // Date.parse rolls a day like 02-30 over instead of refusing it.
-  if (Number.isNaN(time) || new Date(time).toISOString().slice(0, 10) !== day) throw new Error("--since must be a day, yyyy-mm-dd");
+  if (Number.isNaN(time) || new Date(time).toISOString().slice(0, 10) !== day) throw new Error(`--${flag} must be a day, yyyy-mm-dd`);
   return String(time / 1000 - 24 * 60 * 60);
 }
 
 export async function runHuntSlack(argv: string[], io: SlackCliIO = defaultIO): Promise<void> {
   const [command, ...rest] = argv;
-  if (command === undefined || !["check", "post", "find", "read"].includes(command)) throw new Error(USAGE);
+  if (command === undefined || !["check", "post", "find", "day", "read"].includes(command)) throw new Error(USAGE);
   const options = parse(rest);
   const required = (name: keyof typeof OPTIONS): string => {
     const value = options[name];
@@ -84,7 +86,23 @@ export async function runHuntSlack(argv: string[], io: SlackCliIO = defaultIO): 
     if (text === "") throw new Error("--text-file is empty");
     io.out(await slack.post(`${text}\n\n${marker()}`, options.thread));
   } else if (command === "find") {
-    io.out((await slack.find(marker(), dayBefore(required("since")), options.thread)) ?? "none");
+    io.out((await slack.find(marker(), dayBefore(required("since"), "since"), options.thread)) ?? "none");
+  } else if (command === "day") {
+    const day = required("date");
+    const oldest = dayBefore(day, "date");
+    const dayMarker = `hunt-day: ${day}`;
+    const existing = await slack.find(dayMarker, oldest);
+    if (existing !== undefined) {
+      io.out(existing);
+    } else {
+      const posted = await slack.post(`Bug hunt log - ${day}\n\n${dayMarker}`);
+      const winner = (await slack.find(dayMarker, oldest)) ?? posted;
+      if (winner !== posted) {
+        // Another concurrent firing won the race; remove the duplicate parent best-effort.
+        await slack.delete(posted).catch(() => undefined);
+      }
+      io.out(winner);
+    }
   } else {
     io.out(JSON.stringify(await slack.read(required("thread"), options.after), null, 2));
   }

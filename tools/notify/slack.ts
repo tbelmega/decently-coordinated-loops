@@ -103,6 +103,11 @@ export class SlackClient {
     return answer.ts;
   }
 
+  /** Deletes one of the bot's own messages in the channel. */
+  async delete(ts: string): Promise<void> {
+    await this.call("chat.delete", { channel: this.options.channel, ts: requireTimestamp(ts) });
+  }
+
   /** The replies in `thread` newer than `after`, oldest first, without the bot's own. */
   async read(thread: string, after?: string): Promise<SlackReply[]> {
     requireTimestamp(thread);
