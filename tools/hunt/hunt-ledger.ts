@@ -49,7 +49,7 @@ function cell(value: string): string {
   return value.replace(/\|/g, "\\|").replace(/\n/g, " ").trim() || "-";
 }
 
-function sectionRows(text: string, heading: string): string[][] {
+export function sectionRows(text: string, heading: string): string[][] {
   const lines = text.split("\n");
   const start = lines.findIndex((line) => line.trim() === heading);
   if (start < 0) return [];

@@ -1206,6 +1206,23 @@ describe("scheduled hunts", () => {
   };
   const huntThread = (b: Board) => b.fake.read().threads.find((t) => t.title.startsWith("Hunt "))!;
 
+  test("a tick publishes a weekly summary without starting a hunt, only once and never while paused", () => {
+    const b = huntBoard({}, { loops: {
+      hunt: { [HOUSEHOLD]: { ...HUNT_BLOCK, enabled: false, slack: { weekly: true, channel: "C1234567", tokenFile: "~/bot" } } },
+      trackers: { board: { kind: "github-projects", workspace: "org/household-app", team: "1", statusMap: { "in-progress": "In progress" } } },
+    } });
+    const messages: string[] = [];
+    const deps = b.deps({ now: () => new Date("2026-12-14T08:00Z"), weeklyPost: (_, msg) => { messages.push(msg.text); } });
+    expect(runPause(deps, { paused: true })).toBe(0);
+    expect(runTick(deps, { host: HOST, init: true })).toBe(0);
+    expect(messages).toHaveLength(0);
+    expect(runPause(deps, { paused: false })).toBe(0);
+    expect(runTick(deps, { host: HOST })).toBe(0);
+    expect(runTick(deps, { host: HOST })).toBe(0);
+    expect(messages).toHaveLength(1);
+    expect(messages[0]).toContain("hunt-weekly: C1234567-2026-12-07");
+  });
+
   test("a logged-out Claude worker cannot accept a hunt or fall back to T3", () => {
     const b = huntBoard({}, { remote: ["worker-a"], claudeCli: true });
     const worker = b.workers["worker-a"]!;

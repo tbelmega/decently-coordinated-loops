@@ -21,6 +21,8 @@ export interface HuntTrustedConfig {
 }
 
 export interface HuntSlackConfig {
+  /** Independent opt-in for the combined weekly channel report. */
+  weekly?: boolean;
   /** Channel ID, not its name. */
   channel: string;
   /** File holding the bot token, on the host the hunt runs on. */
@@ -133,15 +135,16 @@ function validateBlock(raw: unknown, label: string): HuntConfig {
   let slack: HuntSlackConfig | undefined;
   if (raw.slack !== undefined) {
     if (!isRecord(raw.slack)) throw new Error(`${label}.slack must be an object`);
-    rejectUnknownKeys(raw.slack, ["channel", "tokenFile"], `${label}.slack`);
-    const { channel, tokenFile } = raw.slack;
+    rejectUnknownKeys(raw.slack, ["channel", "tokenFile", "weekly"], `${label}.slack`);
+    const { channel, tokenFile, weekly } = raw.slack;
+    if (weekly !== undefined && typeof weekly !== "boolean") throw new Error(`${label}.slack.weekly must be a boolean`);
     if (typeof channel !== "string" || !/^[CG][A-Z0-9]{6,}$/.test(channel)) {
       throw new Error(`${label}.slack.channel must be a Slack channel ID (C... or G...), not its name`);
     }
     if (typeof tokenFile !== "string" || !/^(~\/|\/)./.test(tokenFile)) {
       throw new Error(`${label}.slack.tokenFile must be an absolute or ~/ path`);
     }
-    slack = { channel, tokenFile };
+    slack = { channel, tokenFile, ...(weekly === undefined ? {} : { weekly }) };
   }
 
   const lenses = stringList(raw.lenses, `${label}.lenses`, [...HUNT_LENSES]);

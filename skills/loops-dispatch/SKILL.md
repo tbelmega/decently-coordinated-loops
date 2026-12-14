@@ -229,6 +229,13 @@ follows loops-pickup → Dispatched item. Absent or `enabled: false`, it starts 
   paused, and its lane, worker route and project path unchanged; a later tick ends a hunt
   thread that has no work yet, and a stopped hunt job or thread is dropped, never
   continued or parked.
+- **Weekly hunt summary** (optional, see loops-hunt): the first eligible tick from Monday
+  09:00 Europe/Berlin through Sunday combines opted-in projects per Slack channel for the
+  previous Monday through Sunday. Paused and excluded projects are skipped. Counts use
+  completed ledger runs. The report checks item heads and dedicated `[#123]` commit
+  trailers on the fetched integration branch, never infers deployment, and changes no
+  board or hunt data. A local receipt beside dispatch state skips completed deliveries.
+  After an uncertain send the bot looks for its channel/week marker before posting again.
 - **Pipeline watch** (optional, `loops.json → pipeline.<project>`): after the revival step
   and before claiming, each tick runs the `statusCommand` of every enabled project whose
   `everyMinutes` (default 10) have passed since its last check, through the control host's

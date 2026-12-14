@@ -240,7 +240,9 @@ state, so a later firing can resume it:
   expected behavior and its quoted source; severity and one sentence why.
 - **Proven:** the test's path, the complete test code in a fenced block, the command, and the
   trimmed failure output of three consecutive runs on the current integration branch.
-- **Refuted:** reviewer, model, verdict and reason.
+- **Refuted:** reviewer, model, verdict and reason. If the verdict stands, include a
+  separate line `Confirming firing: <token>` with the token of the run that confirmed it,
+  even if publication waits. The weekly report uses this to date the finding.
 
 Queue table status: `new`, `proven`, or `stands` (waiting for `maxOpenFindings`). A candidate
 whose test no longer fails on the current integration branch is closed as `already fixed`. An
@@ -452,6 +454,19 @@ copy it into a shell command or the outbox.
   wins if both are there. Then delete its outbox entry.
 - A question already in the outbox when Slack was set up gets `-` as its `Slack ts`: it is
   never sent to Slack and still counts.
+
+### Weekly report
+
+Only after approval for the channel and its contents, opt each participating project in
+with `hunt.<project>.slack.weekly: true`. Use the same bot in a shared channel. Leave it
+absent or false to disable. The controller needs the token file and a full project clone
+with read access to origin. Central dispatch sends the summary independently of hunt starts.
+
+Write the Minor findings Summary as one short, public-safe impact sentence followed by
+`([candidate](<project>/candidates/<id>.md))`. Keep code, test steps, internal links and
+diagnostics out of both the sentence and filed item titles. If a minor finding later
+gets a fix item, name it `<project>-<id>` so its head SHA can be checked. Only the weekly
+report includes these confirmed unticketed impacts. Per-firing messages still use counts.
 
 ## Brake
 

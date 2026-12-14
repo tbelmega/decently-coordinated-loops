@@ -83,6 +83,8 @@ import {
   type DispatchEntry,
   type DispatchState,
 } from "./dispatch-state.ts";
+import { weeklyReports, type WeeklyPost } from "./hunt/weekly.ts";
+import { remoteFixes } from "./hunt/weekly-git.ts";
 import { readHuntState } from "./hunt/hunt-state.ts";
 import { remoteT3Starter, t3Starter, type ThreadStarter } from "./dispatch-t3.ts";
 import { checkoutExists, workerJobs, probeWorker, remoteIntegrationHead, remoteSlotRoom, type JobObservation } from "./dispatch-workers.ts";
@@ -137,6 +139,7 @@ export interface RunDeps {
   /** Posts one pipeline watch message unless the channel (or the thread) already has its
    * marker; throws on failure (tests pass a fake). */
   pipelinePost?(slack: PipelineSlackConfig, message: PipelineMessage): PipelinePosted;
+  weeklyPost?: WeeklyPost;
   /** Whether `ancestor` is contained in `descendant` in the project's local repository; null
    * when that cannot be told (tests pass a fake). */
   pipelineContains?(project: string, ancestor: string, descendant: string): boolean | null;
@@ -1224,6 +1227,25 @@ class Tick {
     }
   }
 
+  reportHunts(): void {
+    const { config } = this.session;
+    if (!config.hunt || config.huntError || !Object.values(config.hunt).some(hunt => hunt.slack?.weekly)) return;
+    const { root, statePath, home } = this.deps;
+    const control = readControl(root);
+    if (control.paused) return;
+    const hunts = Object.fromEntries(Object.entries(config.hunt).filter(([project]) =>
+      !this.dispatch.excludeProjects.includes(project) && !control.pausedProjects.includes(project)));
+    weeklyReports({
+      root, statePath, hunts, now: this.deps.now(), out: line => this.deps.out(line),
+      fixes: project => remoteFixes(localRepo(config, project, home), integrationBranchOf(config, project)),
+      post: (slack, message) => {
+        holdLock(root);
+        (this.deps.weeklyPost ?? postWithCli)(slack, message);
+      },
+    });
+    holdLock(root);
+  }
+
   /** The pipeline watch: for each due, enabled and unpaused project under `loops.json →
    * pipeline`, run its status command, file or update fix items, then claim the new runs and
    * post pending Slack events. Every failure is a WARN; none stops the tick. */
@@ -1947,6 +1969,7 @@ export function runTick(deps: RunDeps, opts: { host?: string; init?: boolean }):
     }
     if (!tick.stopped) tick.revive();
     if (!tick.stopped) tick.watchPipelines();
+    if (!tick.stopped) tick.reportHunts();
     if (!tick.stopped) for (const probed of tick.workers.all()) deps.out(lines(probed, state));
     let started = 0;
     while (!tick.stopped) {
