@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { expect, test } from "bun:test";
 import { rmSync } from "node:fs";
 import { join } from "node:path";
@@ -70,6 +71,7 @@ test("one combined report, confirming run dates, direct and separate fixes, olde
     expect(sent[0]).toContain("board mismatch");
     expect(sent[0]).toContain("https://github.com/Org/app/issues/10");
     expect(sent[0]).not.toMatch(/private.invalid|secret-test/);
+    expect(sent[0]).toContain("Impact omitted");
   } finally { rmSync(repo.dir, { recursive: true }); }
 });
 
@@ -107,6 +109,8 @@ test("refresh origin, ignore local-only commits and ambiguous issue references",
     expect(lookup(12)).toBeNull();
     expect(lookup(undefined, head)).toBeNull();
     expect(remoteFixes(local.dir, "absent")(10)).toBeUndefined();
+    run(remote.dir, ["revert", "--no-edit", fix]);
+    expect(remoteFixes(local.dir, "master")(10, fix)).toBeUndefined();
   } finally { for (const r of [local, remote]) rmSync(r.dir, { recursive: true }); }
 });
 
@@ -131,4 +135,51 @@ test("confirmed on another run, duplicate rows, disputed and false positives, mi
     expect(text).toContain("1 hunt · 1 bug found · 0 fixed · 0 waiting · 1 unverified");
     expect(text).toContain("1 open question · 1 dispute");
   } finally { rmSync(repo.dir, { recursive: true }); }
+});
+
+test("an unfinished firing does not hide completed findings or confirmed queue entries", () => {
+  const repo = fixtureRepo();
+  try {
+    const hunts = config();
+    delete hunts[integration];
+    const ledger = ledgerTemplate(calendar)
+      .replace("## Open questions", "| 2026-12-07 | src | logic | Short event ([candidate](x/candidates/short.md)) | test |\n" +
+        "| 2026-12-14 | src | logic | Incomplete ([candidate](x/candidates/unrecorded.md)) | test |\n## Open questions")
+      .replace("## Firings", ["new", "proven", "stands"].map(status =>
+        "| case-" + status + " | 2026-12-07 | src | P1 | " + status + " | Cannot save " + status + " | record |").join("\n") +
+        "\n| short | 2026-12-07 | src | P2 | stands | Duplicate | record |\n## Firings") +
+      "| 2026-12-07 | completed | abc | src | logic | - | minor,queued | - |\n";
+    const candidates = "hunt/" + calendar + "/candidates/";
+    repo.commit({
+      ["hunt/" + calendar + ".md"]: ledger,
+      [candidates + "short.md"]: "Found in firing completed.",
+      [candidates + "unrecorded.md"]: "Confirming firing: next",
+      [candidates + "case-stands.md"]: "Confirming firing: completed",
+    });
+    let text = "";
+    weeklyReports({ root: repo.dir, statePath: join(repo.dir, "state"), now: monday, hunts,
+      fixes: () => () => null, post: (_, msg) => { text = msg.text; }, out: () => {} });
+    expect(text).toContain("1 hunt · 2 bugs found · 0 fixed · 2 waiting");
+    expect(text).toContain("Short event");
+    expect(text).toContain("P1 · Cannot save stands · unticketed");
+    expect(text).not.toMatch(/Incomplete|Duplicate|Cannot save (new|proven)/);
+  } finally { rmSync(repo.dir, { recursive: true }); }
+});
+
+test("the first commit on a merged side branch takes the integration date", () => {
+  const remote = fixtureRepo(), local = fixtureRepo();
+  try {
+    const base = remote.commit({ a: "start" });
+    const tree = run(remote.dir, ["rev-parse", "HEAD^{tree}"]);
+    const side = run(remote.dir, ["commit-tree", tree, "-p", base, "-m", "Restore event [#20]"]);
+    const tip = run(remote.dir, ["commit-tree", tree, "-p", side, "-m", "Add coverage"]);
+    const merge = spawnSync("git", ["commit-tree", tree, "-p", base, "-p", tip, "-m", "Integrate"], {
+      cwd: remote.dir, encoding: "utf8", env: { ...process.env, GIT_COMMITTER_DATE: "2020-03-10T12:00:00Z" },
+    }).stdout.trim();
+    run(remote.dir, ["update-ref", "refs/heads/master", merge, base]);
+    run(local.dir, ["remote", "add", "origin", remote.dir]);
+    const lookup = remoteFixes(local.dir, "master");
+    expect(lookup(undefined, side)).toBe("2020-03-10");
+    expect(lookup(20)).toBe("2020-03-10");
+  } finally { for (const r of [local, remote]) rmSync(r.dir, { recursive: true }); }
 });

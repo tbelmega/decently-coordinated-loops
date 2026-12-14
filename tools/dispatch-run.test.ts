@@ -1223,6 +1223,26 @@ describe("scheduled hunts", () => {
     expect(messages[0]).toContain("hunt-weekly: C1234567-2026-12-07");
   });
 
+  test("a pause published between weekly messages prevents the second channel post", () => {
+    const weekly = (name: string, channel: string) => ({
+      ...HUNT_BLOCK, enabled: false, issues: { github: "org/" + name }, slack: { weekly: true, channel, tokenFile: "~/bot" },
+    });
+    const tracker = (name: string) => ({ kind: "github-projects", workspace: "org/" + name, team: "1", statusMap: { "in-progress": "In progress" } });
+    const b = huntBoard({}, {
+      loops: { hunt: { [HOUSEHOLD]: weekly(HOUSEHOLD, "C1234567"), [DAYBOOK]: weekly(DAYBOOK, "C7654321") },
+        trackers: { board: tracker(HOUSEHOLD), second: tracker(DAYBOOK) } },
+      projectFields: { [HOUSEHOLD]: { tracker: "board" }, [DAYBOOK]: { tracker: "second" } },
+    });
+    const sent: string[] = [];
+    const deps = b.deps({ now: () => new Date("2026-12-14T08:00Z"), weeklyPost: slack => {
+      sent.push(slack.channel);
+      if (sent.length === 1) b.push(session => b.fx.write(session, CONTROL_FILE,
+        JSON.stringify({ paused: true, pausedProjects: [], note: "" })), "Pause");
+    } });
+    expect(runTick(deps, { host: HOST, init: true })).toBe(0);
+    expect(sent).toEqual(["C1234567"]);
+  });
+
   test("a logged-out Claude worker cannot accept a hunt or fall back to T3", () => {
     const b = huntBoard({}, { remote: ["worker-a"], claudeCli: true });
     const worker = b.workers["worker-a"]!;

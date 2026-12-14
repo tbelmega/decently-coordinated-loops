@@ -7,7 +7,7 @@ export function remoteFixes(repo: string | undefined, branch: string): FixLookup
   const unknown = () => undefined;
   if (!repo) return unknown;
   const git = (...args: string[]) => spawnSync("git", ["-C", repo, ...args], {
-    encoding: "utf8", timeout: 30_000, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+    encoding: "utf8", maxBuffer: 16 * 1024 * 1024, timeout: 30_000, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
   });
   const ref = "refs/remotes/origin/" + branch;
   if (git("check-ref-format", "refs/heads/" + branch).status !== 0 ||
@@ -15,6 +15,8 @@ export function remoteFixes(repo: string | undefined, branch: string): FixLookup
   const tip = git("rev-parse", "--verify", ref);
   if (tip.status !== 0 || git("rev-parse", "--is-shallow-repository").stdout?.trim() !== "false") return unknown;
   const commit = tip.stdout.trim();
+  let mainline: string[] | undefined;
+  let reverts: string[] | undefined;
   return (issue, head) => {
     let sha: string | undefined;
     if (head) {
@@ -35,15 +37,30 @@ export function remoteFixes(repo: string | undefined, branch: string): FixLookup
       }
     }
     if (!sha) return null;
-    // On a non-linear integration branch, use the first merge containing the fix.
-    const path = git("log", "--first-parent", "--ancestry-path", "--format=%H", sha + ".." + commit);
-    if (path.status !== 0) return undefined;
-    const next = path.stdout.trim().split("\n").at(-1);
-    if (next) {
-      const parent = git("rev-parse", next + "^1");
-      if (parent.status !== 0) return undefined;
-      if (!parent.stdout.trim().startsWith(sha)) sha = next;
+    if (!reverts) {
+      const history = git("log", "--format=%B", "--grep=This reverts commit", commit);
+      if (history.status !== 0) return undefined;
+      reverts = [...history.stdout.matchAll(/This reverts commit ([a-f0-9]{7,40})/g)].map(match => match[1]);
     }
+    const reverted = (id: string) => reverts!.some(other => id.startsWith(other) || other.startsWith(id));
+    if (reverted(sha)) return undefined;
+    // Containment is monotone on the first-parent chain. A fix can be
+    // arbitrarily far behind the tip of a merged side branch.
+    if (!mainline) {
+      const log = git("rev-list", "--first-parent", "--reverse", commit);
+      if (log.status !== 0) return undefined;
+      mainline = log.stdout.trim().split("\n");
+    }
+    let low = 0, high = mainline.length - 1;
+    while (low < high) {
+      const middle = Math.floor((low + high) / 2);
+      const check = git("merge-base", "--is-ancestor", sha, mainline[middle]);
+      if (check.status === 0) high = middle;
+      else if (check.status === 1) low = middle + 1;
+      else return undefined;
+    }
+    sha = mainline[low];
+    if (reverted(sha)) return undefined;
     const date = git("show", "-s", "--format=%cI", sha);
     if (date.status !== 0 || !Number.isFinite(Date.parse(date.stdout.trim()))) return undefined;
     return new Date(date.stdout.trim()).toLocaleDateString("sv-SE", { timeZone: "Europe/Berlin" });

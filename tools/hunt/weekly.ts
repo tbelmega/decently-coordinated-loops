@@ -55,31 +55,45 @@ function impact(value = ""): string {
   return text.length > 190 ? text.slice(0, 187) + "..." : text;
 }
 
+/**
+ * Count each completed run and each confirmed candidate once within a project.
+ * A publication supersedes its queue entry, a dispute suppresses both, and only
+ * the confirming run assigns a week. A broken or unfinished row never erases
+ * other rows. Keep undated findings outside totals, old findings separate,
+ * and uncertain fixes visible. Only impact text and configured issue URLs
+ * cross the Slack boundary, never evidence or diagnostics.
+ */
 function projectReport(root: string, project: string, hunt: HuntConfig, week: Week, lookup: () => FixLookup) {
   const ledger = read(root, "hunt", project + ".md");
+  let incomplete = 0;
   function rows(heading: string, width: number) {
     if (!ledger.includes(heading + "\n|")) throw Error("missing table");
     const table = sectionRows(ledger, heading);
-    if (table.some(row => row.length < width)) throw Error("incomplete row");
-    return table;
+    incomplete += table.filter(row => row.length < width).length;
+    return table.filter(row => row.length >= width);
   }
   const runs = new Map<string, string>();
   const filed = new Map<string, string>();
   for (const [date, token, , , , , outcome] of rows("## Firings", 8)) {
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !token || (runs.has(token) && runs.get(token) !== date)) throw Error("invalid firing");
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !token || (runs.has(token) && runs.get(token) !== date)) { incomplete++; continue; }
     runs.set(token, date);
     for (const match of outcome.matchAll(/\bfiled ([a-z0-9-]+)/g)) filed.set(match[1], token);
   }
   const findings = new Map<string, Finding>();
+  for (const [id, , , severity, status, summary] of rows("## Queued candidates", 7)) {
+    if (status !== "stands") continue;
+    if (!/^[a-z0-9-]+$/.test(id) || !/^P[012]$/.test(severity)) { incomplete++; continue; }
+    findings.set(id, { id, severity, slug: project + "-" + id, summary });
+  }
   for (const [, , , summary, proof] of rows("## Minor findings (P2, not filed)", 5)) {
     const id = /\/candidates\/([a-z0-9-]+)\.md/.exec(summary + " " + proof)?.[1] ?? /candidate `([a-z0-9-]+)`/.exec(summary)?.[1];
-    if (!id) throw Error("missing candidate");
+    if (!id) { incomplete++; continue; }
     findings.set(id, { id, severity: "P2", slug: project + "-" + id, summary });
   }
   const disputes = new Set<string>();
   const excluded = new Set<string>();
   for (const [, id, severity, link, ticket, , merged, , dispute] of rows("## Findings", 9)) {
-    if (!/^[a-z0-9-]+$/.test(id) || !/^P[012]$/.test(severity)) throw Error("invalid finding");
+    if (!/^[a-z0-9-]+$/.test(id) || !/^P[012]$/.test(severity)) { incomplete++; continue; }
     if (/^(pending|confirmed)\b/.test(dispute)) {
       if (dispute.startsWith("pending")) disputes.add(id);
       excluded.add(id);
@@ -98,21 +112,36 @@ function projectReport(root: string, project: string, hunt: HuntConfig, week: We
   };
   let fixes: FixLookup | undefined;
   for (const f of findings.values()) {
-    let token = f.run;
-    const path = ["hunt", project, "candidates", f.id + ".md"];
-    if (existsSync(join(root, ...path))) {
-      const record = read(root, ...path);
-      const found = record.split("\n## Proven")[0];
-      token = /^Confirming firing: `?([\w.-]+)`? *$/m.exec(record)?.[1] ?? token ?? /\bfiring\s*:?\s*`?([\w.-]+)/i.exec(found)?.[1];
+    let date: string | undefined;
+    try {
+      let token = f.run;
+      const path = ["hunt", project, "candidates", f.id + ".md"];
+      if (existsSync(join(root, ...path))) {
+        const record = read(root, ...path);
+        const confirmed = /^Confirming firing: `?([\w.-]+)`? *$/m.exec(record)?.[1];
+        // Legacy records have only the firing in the Found section or filing outcome.
+        const found = record.split("\n## Proven")[0];
+        const legacy = [...found.matchAll(/\bfiring\s*:?\s*`?([\w.-]+)/gi)]
+          .map(match => match[1].replace(/\.$/, "")).find(value => runs.has(value));
+        token = confirmed ?? token ?? legacy;
+      }
+      if (token) date = runs.get(token);
+    } catch {
+      // A checkpoint may be visible before the confirming run is recorded.
     }
-    const date = token && runs.get(token);
-    if (!date) throw Error("unknown firing");
+    if (!date) { incomplete++; continue; }
     if (date > week.end) continue;
-    const item = boardItem(root, f.slug, project);
+    let item;
+    let unreadable = false;
+    try {
+      item = boardItem(root, f.slug, project);
+    } catch {
+      unreadable = true;
+    }
     const onBoard = item && ["merged", "tested", "delivered", "accepted"].includes(item.state);
     fixes ??= lookup();
     const fix = fixes(f.issue, item?.links.headSha);
-    const uncertain = fix === undefined || onBoard || f.merged || (!f.summary && !f.issue);
+    const uncertain = unreadable || fix === undefined || onBoard || f.merged || (!f.summary && !f.issue);
     const status = fix ? "fixed" : uncertain ? "unverified" : "waiting";
     const issue = f.issue ? "https://github.com/" + hunt.issues.github + "/issues/" + f.issue : "unticketed";
     const mismatch = item && !!fix !== onBoard && fix !== undefined ? " (board mismatch)" : "";
@@ -120,7 +149,7 @@ function projectReport(root: string, project: string, hunt: HuntConfig, week: We
     if (date >= week.start) result[status].push(line);
     else if (!fix || (fix >= week.start && fix <= week.end)) result.earlier.push(status + " · " + line);
   }
-  return result;
+  return { ...result, incomplete };
 }
 
 export type WeeklyPost = (slack: HuntSlackConfig, message: {
@@ -145,6 +174,7 @@ function render(options: Options, projects: string[], week: Week, marker: string
     try {
       const result = projectReport(options.root, project, options.hunts[project], week, () => options.fixes(project));
       reports.push(result);
+      if (result.incomplete) breakdown.push(project + " · " + count(result.incomplete, "incomplete record") + " excluded");
       const bugs = result.fixed.length + result.waiting.length + result.unverified.length;
       breakdown.push(project + " · " + count(result.runs, "hunt") + " · " + count(bugs, "bug"));
     } catch {
@@ -155,7 +185,7 @@ function render(options: Options, projects: string[], week: Week, marker: string
   const total = (key: "runs" | "questions" | "disputes") => reports.reduce((sum, r) => sum + r[key], 0);
   const fixed = reports.flatMap(r => r.fixed), waiting = reports.flatMap(r => r.waiting);
   const unknown = reports.flatMap(r => r.unverified), earlier = reports.flatMap(r => r.earlier);
-  const title = week.start + " to " + week.end + (reports.length < projects.length ? " (incomplete)" : "");
+  const title = week.start + " to " + week.end + (reports.length < projects.length || reports.some(r => r.incomplete) ? " (incomplete)" : "");
   const headline = [title];
   if (reports.length) {
     headline.push(count(total("runs"), "hunt"), count(fixed.length + waiting.length + unknown.length, "bug") + " found",

@@ -1231,7 +1231,13 @@ class Tick {
     const { config } = this.session;
     if (!config.hunt || config.huntError || !Object.values(config.hunt).some(hunt => hunt.slack?.weekly)) return;
     const { root, statePath, home } = this.deps;
-    const control = readControl(root);
+    let control: DispatchControl;
+    try {
+      control = readControl(root);
+    } catch {
+      this.deps.out("WARN weekly hunt: dispatch control unreadable");
+      return;
+    }
     if (control.paused) return;
     const hunts = Object.fromEntries(Object.entries(config.hunt).filter(([project]) =>
       !this.dispatch.excludeProjects.includes(project) && !control.pausedProjects.includes(project)));
@@ -1239,6 +1245,14 @@ class Tick {
       root, statePath, hunts, now: this.deps.now(), out: line => this.deps.out(line),
       fixes: project => remoteFixes(localRepo(config, project, home), integrationBranchOf(config, project)),
       post: (slack, message) => {
+        holdLock(root);
+        // Building a report can involve multiple remote fetches. A published
+        // pause or destination change while doing that cancels this send.
+        const synced = syncCheckout(root, IGNORE);
+        if (!synced.ok || synced.behind || this.stopped || !this.reload() ||
+            JSON.stringify(this.session.config.hunt) !== JSON.stringify(config.hunt) ||
+            JSON.stringify(this.session.config.dispatch?.excludeProjects) !== JSON.stringify(config.dispatch?.excludeProjects) ||
+            JSON.stringify(readControl(root)) !== JSON.stringify(control)) throw Error("weekly delivery no longer authorized");
         holdLock(root);
         (this.deps.weeklyPost ?? postWithCli)(slack, message);
       },

@@ -457,12 +457,13 @@ copy it into a shell command or the outbox.
 
 ### Weekly report
 
+Update all dispatch and hunt hosts first. Older versions refuse the new Slack key.
 Only after approval for the channel and its contents, opt each participating project in
 with `hunt.<project>.slack.weekly: true`. Use the same bot in a shared channel. Leave it
 absent or false to disable. The controller needs the token file and a full project clone
 with read access to origin. Central dispatch sends the summary independently of hunt starts.
 
-Write the Minor findings Summary as one short, public-safe impact sentence followed by
+Write each standing queue entry and the Minor findings Summary as one short, public-safe impact sentence followed by
 `([candidate](<project>/candidates/<id>.md))`. Keep code, test steps, internal links and
 diagnostics out of both the sentence and filed item titles. If a minor finding later
 gets a fix item, name it `<project>-<id>` so its head SHA can be checked. Only the weekly
