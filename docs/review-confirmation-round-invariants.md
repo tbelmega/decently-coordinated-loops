@@ -48,6 +48,10 @@ eligibility check to the pass dispatch) and the base-delta handling ahead of it.
   `--model` flags that route it; an alternative is recorded only by position and an edited
   alternatives list could route it elsewhere silently.
 
+- A configured subscription fallback changes only the exhausted pass and records the
+  attempted replacement before launch. That replacement is the saved retry tuple.
+  Explicit flags disable switching. Contributor permission is rechecked even on retries.
+
 ## Decision
 
 **Removed**, twice: the derived confirmation range, then the failed-attempt recovery added along the way.

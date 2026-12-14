@@ -291,6 +291,18 @@ describe("review alternatives validation", () => {
     }
   }
 
+  test("validates quota targets and explicit Contributor opt-in before launch", () => {
+    const target = {reviewer: "opencode", model: "opencode-go/secondary"} as const;
+    const contributor = {...target,model:"opencode-go/example-contributor",projects:[]};
+    const loadTarget = (onQuotaExhausted: unknown) => load([{when:{model:"writer"}, reviewer:"claude", onQuotaExhausted}]);
+    expect(loadTarget({...target,contributor}).review.alternatives?.[0].onQuotaExhausted).toEqual({...target,contributor});
+    for (const invalid of [null,{}, {contributor}, {...target,effort:" "}, {...target,reviewer:"claude"},
+      {...target,model:contributor.model}, {...target,contributor:{...contributor,projects:["*"]}},
+      {...target,contributor:{...contributor,projects:["unknown"]}}, {...target,extra:true}]) {
+      expect(()=>loadTarget(invalid)).toThrow();
+    }
+  });
+
   test("accepts ordered prefix conditions with optional model and effort", () => {
     const alternatives = [
       {when: {harness: "codex", model: "gpt"}, reviewer: "claude", model: "opus", effort: "high"},

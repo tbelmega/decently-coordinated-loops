@@ -1,4 +1,6 @@
 #!/usr/bin/env bun
+import {preparePublicReview} from "./public-review.ts";
+import {invokePass} from "./invoke-pass.ts";
 // `bun cli-review.ts <start|disposition|status> [options]` - drive a local, forge-independent
 // code review of the committed change on the current branch, using the reviewer
 // adapter this instance activated (loops.json → review). Runs from the *target* repo,
@@ -93,6 +95,7 @@ import {
   missingReviewerAlternativeIdentityFields,
   planReviewerPasses,
   type ReviewPassTemplate,
+  type ReviewPassSelection,
   type ReviewRoutingEvidence,
 } from "./reviewer-routing.ts";
 import { reviewPrompt, type ReviewContextDocument } from "./review-prompt.ts";
@@ -103,15 +106,6 @@ import {
   reviewEvidencePaths,
   type ReviewStatus,
 } from "./review-status.ts";
-
-/** One reviewer invocation of a round: a persona (or legacy pass) bound to its
- * adapter, model, and effort. */
-interface PlannedPass {
-  pass: ReviewPersonaName;
-  reviewer: Reviewer;
-  model?: string;
-  effort?: string;
-}
 
 interface StartOptions {
   baseRef: string;
@@ -1412,12 +1406,11 @@ async function startReview(options: StartOptions): Promise<void> {
         alternativesEnabled:
           matched !== undefined || retryEvidence?.selection.kind === "alternative",
       });
-      const plannedPasses: PlannedPass[] = selections.map((selection) => ({
-        pass: selection.pass,
-        reviewer: getReviewer(selection.reviewer),
-        ...(selection.model ? {model: selection.model} : {}),
-        ...(selection.effort ? {effort: selection.effort} : {}),
-      }));
+      // A historical failure without saved eligibility cannot acquire permission
+      // to send review material to a second provider through a config edit.
+      if (pendingFailure && !retryEvidence) {
+        for (const pass of selections) delete pass.onQuotaExhausted;
+      }
       const selection = retryEvidence?.selection ?? (matched
         ? {kind: "alternative" as const, index: matched.index, when: matched.alternative.when}
         : {kind: "default" as const});
@@ -1432,10 +1425,11 @@ async function startReview(options: StartOptions): Promise<void> {
         ...(legacyRoutingInitialization ? {legacyInitialization: true as const} : {}),
       };
       const firstSelection = selections[0];
-      modelLabel = firstSelection.model
+      const selectedLabel = () => firstSelection.model
         ? `${firstSelection.reviewer}/${firstSelection.model}`
         : `${firstSelection.reviewer} (default)`;
-      let shadowPlanned: PlannedPass[] = [];
+      modelLabel = selectedLabel();
+      let shadowPlanned: ReviewPassSelection[] = [];
       if (usingPersonas && scopedRange && options.shadowFull) {
         const shadowTemplates: ReviewPassTemplate[] = (options.personas ?? [])
           .filter((persona) => personaCovers(persona, 1) && persona.name !== "confirmation")
@@ -1455,12 +1449,8 @@ async function startReview(options: StartOptions): Promise<void> {
           alternativesEnabled:
             retryEvidence?.selection.kind === "alternative" || matched !== undefined,
         });
-        shadowPlanned = shadowSelections.map((shadowSelection) => ({
-          pass: shadowSelection.pass,
-          reviewer: getReviewer(shadowSelection.reviewer),
-          ...(shadowSelection.model ? {model: shadowSelection.model} : {}),
-          ...(shadowSelection.effort ? {effort: shadowSelection.effort} : {}),
-        }));
+        for (const pass of shadowSelections) delete pass.onQuotaExhausted;
+        shadowPlanned = shadowSelections;
         attemptRouting = {...attemptRouting, shadowPasses: shadowSelections};
       }
       // The reviewer sees, and the ledger records, exactly the range that was audited:
@@ -1536,12 +1526,12 @@ async function startReview(options: StartOptions): Promise<void> {
             (finding.priority === "P0" || finding.priority === "P1"),
         );
       const runPlannedPass = async (
-        planned: PlannedPass,
+        planned: ReviewPassSelection,
         passManifest: ReviewManifest,
         classify: boolean,
         fileCoverage: FileCoverage = "complete",
       ): Promise<{result: ReviewPassResult; stats: ReviewPassStats}> => {
-        const prompt = reviewPrompt({
+        const promptInput = {
           pass: planned.pass,
           manifest: passManifest,
           contextDocuments: context.documents,
@@ -1559,19 +1549,31 @@ async function startReview(options: StartOptions): Promise<void> {
           ...(refuteRejections ? {refuteRejections: true} : {}),
           ...(usingPersonas ? {personaBriefs: true} : {}),
           ...(fileCoverage === "reported" ? {coverageAsReported: true} : {}),
-        });
+        };
+        const prompt = reviewPrompt(promptInput);
         dumpReviewPrompt(options.item, pendingEpoch, pendingLogicalRound, planned.pass, prompt);
         const passStarted = Date.now();
-        const invocation = await planned.reviewer.invoke({
-          prompt,
-          model: planned.model,
-          effort: planned.effort,
-          cwd: repository,
-          ranges: [
-            `${passManifest.baseSha}..${passManifest.headSha}`,
-            ...(remediationRange ? [`${remediationRange.baseSha}..${remediationRange.headSha}`] : []),
-            ...(baseDeltaRange ? [`${baseDeltaRange.baseSha}..${baseDeltaRange.headSha}`] : []),
-          ],
+        const ranges = [
+          `${passManifest.baseSha}..${passManifest.headSha}`,
+          ...(remediationRange ? [`${remediationRange.baseSha}..${remediationRange.headSha}`] : []),
+          ...(baseDeltaRange ? [`${baseDeltaRange.baseSha}..${baseDeltaRange.headSha}`] : []),
+        ];
+        const invocation = await invokePass(planned, {prompt, cwd: repository, ranges}, model => {
+          if (!options.dataRepo || shadowPlanned.includes(planned)) return undefined;
+          const config = loadConfig(options.dataRepo);
+          const roots = reviewedRoots(process.env.HOME ?? homedir());
+          const projects = Object.entries(config.projects).filter(([, entry]) =>
+            entry.repo && roots.includes(canonicalPath(entry.repo)));
+          if (projects.length !== 1) return undefined;
+          const [project, entry] = projects[0];
+          if (project !== options.authority?.project) return undefined;
+          const current = resolveReviewConfig(config, project);
+          const consent = matchReviewerAlternative(current.alternatives ?? [], identity)?.alternative.onQuotaExhausted?.contributor;
+          if (!consent || consent.model !== model || !consent.projects.includes(project)) return undefined;
+          const saved = planned.onQuotaExhausted?.contributor;
+          if (saved && !saved.projects.includes(project)) return undefined;
+          const effort = saved ? saved.effort : planned.effort;
+          return preparePublicReview(repository, entry.integrationBranch ?? config.integrationBranch, promptInput, ranges, model, effort);
         });
         const stats: ReviewPassStats = {
           elapsedMs: Date.now() - passStarted,
@@ -1599,7 +1601,7 @@ async function startReview(options: StartOptions): Promise<void> {
         // process. allSettled lets every pass run to completion, so one failure
         // fails the attempt without killing the sibling processes mid-flight.
         const settled = await Promise.allSettled(
-          plannedPasses.map((planned) =>
+          selections.map((planned) =>
             // Where the full-range personas prove every hunk, the confirmation persona
             // reports what it inspected.
             planned.pass === "confirmation" && splitPersonas
@@ -1608,7 +1610,7 @@ async function startReview(options: StartOptions): Promise<void> {
           ),
         );
         const failures = settled
-          .map((outcome, index) => ({outcome, planned: plannedPasses[index]!}))
+          .map((outcome, index) => ({outcome, planned: selections[index]!}))
           .filter((entry) => entry.outcome.status === "rejected");
         if (failures.length > 0) {
           throw new Error(
@@ -1625,7 +1627,7 @@ async function startReview(options: StartOptions): Promise<void> {
           passStats.push(outcome.value.stats);
         }
       } else {
-        for (const planned of plannedPasses) {
+        for (const planned of selections) {
           const {result, stats} = await runPlannedPass(
             planned,
             reviewedManifest,
@@ -1635,6 +1637,7 @@ async function startReview(options: StartOptions): Promise<void> {
           passStats.push(stats);
         }
       }
+      modelLabel = selectedLabel();
       const roundElapsedMs = Date.now() - roundStarted;
       // C2 shadow instrument: on a scoped round started with --shadow-full, the
       // round-1 personas also audit the full range. Recorded, never blocking: a
@@ -1754,8 +1757,8 @@ async function startReview(options: StartOptions): Promise<void> {
             coverage: result.coverage,
             ...(passStats[index] ? {elapsedMs: passStats[index].elapsedMs} : {}),
             ...(passStats[index]?.tokens ? {tokens: passStats[index].tokens} : {}),
-            ...(plannedPasses[index]?.model ? {model: plannedPasses[index].model} : {}),
-            ...(plannedPasses[index]?.effort ? {effort: plannedPasses[index].effort} : {}),
+            ...(selections[index]?.model ? {model: selections[index].model} : {}),
+            ...(selections[index]?.effort ? {effort: selections[index].effort} : {}),
           })),
           obligations: combined.obligations,
           // The loop controls this round ran under, so a later measurement can tell a
@@ -1786,7 +1789,8 @@ async function startReview(options: StartOptions): Promise<void> {
       const reason = error instanceof Error ? error.message : String(error);
       const failed = recordReviewFailure(ledger, {
         headSha,
-        model: modelLabel,
+        model: attemptRouting?.finalPasses[0]?.model
+          ? `${attemptRouting.finalPasses[0].reviewer}/${attemptRouting.finalPasses[0].model}` : modelLabel,
         attemptedAt: new Date().toISOString(),
         reason,
         ...(attemptRouting ? {routing: attemptRouting} : {}),

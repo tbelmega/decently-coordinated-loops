@@ -1,3 +1,4 @@
+import type {QuotaEvidence} from "./quota.ts";
 import type {
   ReviewAlternativeConfig,
   ReviewImplementerIdentity,
@@ -12,7 +13,7 @@ export interface ReviewPassTemplate {
   effort?: string;
 }
 
-export interface ReviewPassSelection {
+export interface ReviewPassSelection extends QuotaEvidence {
   pass: ReviewPersonaName;
   reviewer: ReviewerId;
   model?: string;
@@ -100,7 +101,7 @@ export function planReviewerPasses(input: {
   // not run (a widened round adds the round-1 personas) is planned like a first attempt.
   // Each saved tuple answers one template, so same-name personas keep their own.
   const unclaimed = [...(input.saved ?? [])];
-  const baseline: ReviewPassTemplate[] = input.templates.map((template) => {
+  const baseline: (ReviewPassTemplate & QuotaEvidence)[] = input.templates.map((template) => {
     const savedIndex = unclaimed.findIndex((selection) => selection.pass === template.pass);
     if (savedIndex >= 0) return unclaimed.splice(savedIndex, 1)[0]!;
     if (!input.alternative) return template;
@@ -109,6 +110,7 @@ export function planReviewerPasses(input: {
     const effort = override?.effort ?? input.alternative.effort;
     return {
       pass: template.pass,
+      onQuotaExhausted: input.alternative.onQuotaExhausted,
       reviewer: override?.reviewer ?? input.alternative.reviewer,
       ...(model ? {model} : {}),
       ...(effort ? {effort} : {}),
@@ -126,6 +128,8 @@ export function planReviewerPasses(input: {
     }
     return {
       pass: pass.pass,
+      ...(reviewer === "claude" && pass.onQuotaExhausted && !Object.values(input.explicit).some(Boolean)
+        ? {onQuotaExhausted: pass.onQuotaExhausted} : {}),
       reviewer,
       ...(model ? {model} : {}),
       ...(effort ? {effort} : {}),

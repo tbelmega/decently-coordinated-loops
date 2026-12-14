@@ -1,3 +1,4 @@
+import {quotaFixture, quotaRoute} from "./quota-fixture.ts";
 import { describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -4333,5 +4334,206 @@ describe("cli-review failed attempts and partial ledger writes", () => {
     expect(ledger.failures ?? []).toHaveLength(0);
     expect(ledger.rounds).toHaveLength(2);
     expect(ledger.rounds[1].routing?.retryOf).toBeUndefined();
+  });
+});
+
+describe("subscription exhaustion", () => {
+  const flags = ["--implementer-model", "writer"];
+  function setup() {
+    const {repository} = createReviewRepository();
+    const data = mkdtempSync(join(tmpdir(), "quota-data-"));
+    const fake = quotaFixture();
+    const config = (route: object) =>
+      writeFileSync(
+        join(data, "loops.json"),
+        JSON.stringify({
+          review: {
+            alternatives: [route],
+            personas: [
+              ...["diff", "integration", "adversarial"].map((name) => ({name, fromRound: 1, toRound: 1})),
+              {name: "confirmation", fromRound: 2},
+            ],
+          },
+        }),
+      );
+    config(quotaRoute);
+    const run = (env = {}, extra: string[] = []) =>
+      runStart(repository, data, "quota", "master", {...fake.env, ...env}, [...flags, ...extra]);
+    const ledger = () => readItemLedger(repository, "quota");
+    return {repository, data, fake, run, ledger, config};
+  }
+  test("switches only the exhausted persona and records attribution", () => {
+    const {run, ledger} = setup();
+    const result = run({LIMIT_PASS: "integration"});
+    expect(result.stderr).toBe("");
+    expect(result.status).toBe(0);
+    const round = ledger().rounds[0];
+    expect(round.routing.finalPasses.map((p: {model: string}) => p.model)).toEqual(["primary", "opencode-go/secondary", "primary"]);
+    expect(round.routing.finalPasses[1].switchedFrom.model).toBe("primary");
+    expect(round.audit.passes[1].model).toBe("opencode-go/secondary");
+    expect(round.audit.passes[1].tokens).toEqual({input:7, output:2, total:9});
+  });
+  test("a later match cannot supply quota permission to the first one", () => {
+    const {run, data, fake} = setup();
+    const first = {...quotaRoute, onQuotaExhausted: undefined};
+    writeFileSync(join(data, "loops.json"), JSON.stringify({review: {alternatives: [first, quotaRoute]}}));
+    expect(run().status).toBe(1);
+    expect(readFileSync(fake.log,"utf8")).not.toContain("opencode-go/secondary");
+  });
+  test("a failed fallback keeps the attempted reviewer with unchanged configuration", () => {
+    const {run, ledger, fake} = setup();
+    writeFileSync(fake.fail, "");
+    expect(run().status).toBe(1);
+    unlinkSync(fake.fail);
+    expect(run().status).toBe(0);
+    expect(ledger().rounds[0].routing.finalPasses.map((p: {model:string}) => p.model))
+      .toEqual(Array(3).fill("opencode-go/secondary"));
+    expect(readFileSync(fake.log,"utf8").trim().split("\n")).toHaveLength(9);
+  });
+  test("exhausted confirmation honors its own primary and the shared fallback", () => {
+    const {run, ledger, config, repository, fake} = setup();
+    config({...quotaRoute, personas: {confirmation: {model: "confirm", effort: "high"}}});
+    expect(run({LIMIT_PASS: "none", FAKE_FINDINGS_JSON: JSON.stringify([fakeFinding()])}).status).toBe(0);
+    for (const finding of ledger().rounds[0].findings) {
+      expect(runDisposition(repository, "quota", finding.id, "rejected", "explained").status).toBe(0);
+    }
+    expect(run({LIMIT_PASS: "confirmation"}).status).toBe(0);
+    const pass = ledger().rounds[1].routing.finalPasses.find((p: {pass: string}) => p.pass === "confirmation");
+    expect(pass).toMatchObject({model: "opencode-go/secondary", switchedFrom: {model: "confirm", effort: "high"}});
+    expect(readFileSync(fake.log, "utf8")).toContain('"model":"confirm"');
+  });
+  test("a failed fallback pins the actual reviewer on retry despite a config change", () => {
+    const {run, ledger, fake, config} = setup();
+    writeFileSync(fake.fail, "");
+    expect(run().status).toBe(1);
+    expect(ledger().failures[0].routing.finalPasses[0].model).toBe("opencode-go/secondary");
+    unlinkSync(fake.fail);
+    config({...quotaRoute, model: "changed"});
+    expect(run().status).toBe(0);
+    expect(ledger().rounds).toHaveLength(1);
+    expect(readFileSync(fake.log, "utf8").trim().split("\n")).toHaveLength(9);
+  });
+  for (const flag of [
+    ["--effort", "high"],
+    ["--model", "manual"],
+    ["--reviewer", "claude"],
+  ]) {
+    test("pins " + flag[0], () => {
+      const {run, fake} = setup();
+      expect(run({}, flag).status).toBe(1);
+      expect(readFileSync(fake.log, "utf8")).not.toContain("opencode-go/secondary");
+    });
+  }
+  test("an ordinary 429 cannot authorize switching", () => {
+    const {run, fake} = setup();
+    expect(run({ERROR_FIELDS: '{"api_error":"rate_limit_error"}'}).status).toBe(1);
+    expect(readFileSync(fake.log, "utf8")).not.toContain("opencode-go/secondary");
+  });
+});
+
+describe("Contributor routing", () => {
+  function publicProject() {
+    const {repository} = createReviewRepository();
+    const data = mkdtempSync(join(tmpdir(), "public-context-"));
+    const project = TEST_IDENTITIES.projects.household;
+    const fake = quotaFixture();
+    const item = "public-pass";
+    const text = `---\ntitle: Public review\nproject: ${project}\nstate: in-progress\n---\n`;
+    mkdirSync(join(data, "items"));
+    const path = join(data, "items", item + ".md");
+    writeFileSync(path, text);
+    writeFileSync(join(repository, "public.md"), text);
+    git(repository, ["add", "public.md"]);
+    git(repository, ["commit", "-qm", "Publish scope"]);
+    git(repository, ["update-ref", "refs/remotes/origin/master", "HEAD"]);
+    mkdirSync(join(repository, ".reviews"), {recursive: true});
+    writeFileSync(join(repository, ".reviews", "private.txt"), "private-value");
+    const model = "opencode-go/example-contributor";
+    const config = (projects = [project], duplicate = false, personas = false) => {
+      const contributor = {projects, model, reviewer: "opencode"};
+      writeFileSync(
+        join(data, "loops.json"),
+        JSON.stringify({
+          projects: {[project]: {repo: repository}, ...(duplicate ? {other: {repo: repository}} : {})},
+          review: {
+            ...(personas
+              ? {
+                  personas: [
+                    {name: "diff", fromRound: 1, toRound: 1},
+                    {name: "confirmation", fromRound: 2},
+                  ],
+                }
+              : {auditPasses: ["diff"]}),
+            alternatives: [{...quotaRoute, onQuotaExhausted: {...quotaRoute.onQuotaExhausted, contributor}}],
+          },
+        }),
+      );
+    };
+    config();
+    const run = (env = {}) =>
+      runStart(repository, data, item, "master", {...fake.env, ...env}, ["--implementer-model", "writer"]);
+    const calls = () =>
+      readFileSync(fake.log, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line));
+    return {run, calls, config, path, model, repository, data, fake};
+  }
+  test("only the public snapshot and portable context reach the opted-in model", () => {
+    const f = publicProject();
+    const result = f.run();
+    expect(result.stderr).toBe("");
+    expect(result.status).toBe(0);
+    const [primary, fallback] = f.calls();
+    expect(primary.model).toBe("primary");
+    expect(fallback.model).toBe(f.model);
+    expect(fallback.files.sort()).toEqual(["base.txt", "change.txt", "public.md"]);
+    expect(fallback.prompt).toContain("Public review");
+    for (const value of [f.data, f.repository, "private-value"]) expect(JSON.stringify(fallback)).not.toContain(value);
+    expect(fallback.args).not.toContain("--variant");
+  });
+  test("confirmation uses public notes only when the exact text is published", () => {
+    const f = publicProject();
+    f.config(undefined, false, true);
+    const first = f.run({LIMIT_PASS: "none", FAKE_FINDINGS_JSON: JSON.stringify([fakeFinding()])});
+    expect(first.status).toBe(0);
+    const finding = readItemLedger(f.repository, "public-pass").rounds[0].findings[0];
+    expect(runDisposition(f.repository, "public-pass", finding.id, "rejected", "explained").status).toBe(0);
+    writeFileSync(join(f.repository, "response.txt"), `${finding.id} "${finding.title}" - rejected: explained`);
+    git(f.repository, ["add", "response.txt"]);
+    git(f.repository, ["commit", "-qm", "Publish response"]);
+    git(f.repository, ["update-ref", "refs/remotes/origin/master", "HEAD"]);
+    const next = f.run({LIMIT_PASS: "confirmation"});
+    expect(next.status).toBe(0);
+    expect(
+      f
+        .calls()
+        .filter((c) => c.pass === "confirmation")
+        .map((c) => c.model),
+    ).toEqual(["primary", f.model]);
+  });
+  for (const reason of ["private", "ambiguous", "disabled", "symlink", "unpublished"]) {
+    test(reason + " context chooses the ordinary route", () => {
+      const f = publicProject();
+      if (reason === "private") writeFileSync(f.path, readFileSync(f.path, "utf8") + "private-value");
+      if (reason === "ambiguous") f.config(undefined, true);
+      if (reason === "disabled") f.config([]);
+      if (reason === "unpublished") git(f.repository, ["update-ref", "-d", "refs/remotes/origin/master"]);
+      if (reason === "symlink") {
+        symlinkSync(f.path, join(f.repository, "link"));
+        git(f.repository, ["add", "link"]);
+        git(f.repository, ["commit", "-qm", "Add link"]);
+      }
+      expect(f.run().status).toBe(0);
+      expect(f.calls().map((c) => c.model)).toEqual(["primary", "opencode-go/secondary"]);
+    });
+  }
+  test("a failed Contributor pass never chains and cannot retry after revocation", () => {
+    const f = publicProject();
+    writeFileSync(f.fake.fail, "");
+    expect(f.run().status).toBe(1);
+    f.config([]);
+    expect(f.run().status).toBe(1);
+    expect(f.calls().map((c) => c.model)).toEqual(["primary", f.model]);
   });
 });

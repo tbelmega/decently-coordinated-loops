@@ -1,3 +1,5 @@
+import {invokePass} from "./invoke-pass.ts";
+import {quotaEvidence, switchLabel, type QuotaEvidence} from "./quota.ts";
 /** Advisory draft evidence is isolated from implementation ledgers. Input snapshots,
  * completed-round accounting, and owner-authorized extensions survive retries; neither
  * reviewed nor changed draft status grants approval or an implementation pass.
@@ -15,7 +17,7 @@ import {reviewAuditPasses, reviewPersonaNames, type ReviewConfig, type ReviewImp
 import {combineReviewPasses, parseReviewPass, type CombinedAuditFinding, type CombinedAuditNote, type ReviewPassResult, type ReviewCoverageManifest} from "./review-audit.ts";
 import {parseItemFileText} from "../parse.ts";
 import {priorityDefinitions} from "./review-prompt.ts";
-import {getReviewer, isReviewerId, type ReviewerId} from "./reviewers.ts";
+import {isReviewerId, type ReviewerId} from "./reviewers.ts";
 import {acquireReviewLock} from "./review-lock.ts";
 import {writeFileAtomically} from "./atomic-write.ts";
 import {matchReviewerAlternative, missingReviewerAlternativeIdentityFields, planReviewerPasses, type ReviewPassTemplate, type ReviewRoutingSelection} from "./reviewer-routing.ts";
@@ -28,7 +30,7 @@ interface DraftPolicy {
   profileName?: string;
 }
 interface Snapshot {path: string; content: string; digest: string}
-interface PassPlan {pass: ReviewPersonaName; reviewer: ReviewerId; model?: string; effort?: string}
+interface PassPlan extends QuotaEvidence {pass: ReviewPersonaName; reviewer: ReviewerId; model?: string; effort?: string}
 interface DraftPass extends PassPlan {result: ReviewPassResult}
 interface DraftFinding extends CombinedAuditFinding {id: string}
 interface DraftRoutingEvidence {identity: ReviewImplementerIdentity; selection: ReviewRoutingSelection}
@@ -131,7 +133,7 @@ function plan(value: unknown): PassPlan {
   const input = object(value);
   const pass = reviewPersonaNames.find((name) => name === input.pass);
   if (!pass || !isReviewerId(input.reviewer)) throw new Error("invalid draft reviewer pass");
-  return {pass, reviewer: input.reviewer, ...(input.model !== undefined ? {model: string(input.model)} : {}),
+  return {pass, reviewer: input.reviewer, ...quotaEvidence(input), ...(input.model !== undefined ? {model: string(input.model)} : {}),
     ...(input.effort !== undefined ? {effort: string(input.effort)} : {})};
 }
 function combined(attempt: DraftAttempt): void {
@@ -199,6 +201,8 @@ function markdown(record: DraftRecord): string {
         `Work identity: ${literal(attempt.routing.identity.harness ?? "unknown")} / ${literal(attempt.routing.identity.model ?? "unknown")} / ${literal(attempt.routing.identity.effort ?? "unknown")}`,
         `Routing: ${attempt.routing.selection.kind === "alternative" ? `alternative ${attempt.routing.selection.index}` : "default"}`,
       ] : []),
+      ...attempt.planned.filter(pass => pass.switchedFrom).map(pass =>
+        literal(`${pass.pass}: ${switchLabel(pass)}${pass.reviewer}/${pass.model}/${pass.effort ?? "default"}`)),
       ...(attempt.error ? [`Failure: ${literal(attempt.error)}`] : []),
       ...(attempt.draft ? [`Draft digest: ${attempt.draft.digest}`] : []),
       ...(attempt.intent ? [`Intent digest: ${attempt.intent.digest}`] : []),
@@ -352,7 +356,7 @@ export async function runDraftCommand(command: string, args: string[], resolvePo
           priorityDefinitions, ...(attempt.severityFloor ? ["Report P0/P1 in findings and P2/P3 in notes. Do not inflate severity."] : []),
           "DRAFT_REVIEW_INPUT\n" + JSON.stringify({pass: pass.pass, coverage, draft: attempt.draft, intent: attempt.intent,
             previous: record.attempts.slice(0, -1).map((prior) => ({round: prior.round, state: prior.state, findings: prior.findings})), decisions: record.decisions})].join("\n\n");
-        const invocation = await getReviewer(pass.reviewer).invoke({prompt, cwd: repository, model: pass.model, effort: pass.effort});
+        const invocation = await invokePass(pass, {prompt, cwd: repository});
         attempt.passes.push({...pass, result: parseReviewPass(invocation.review, pass.pass, manifest(attempt.draft, attempt.intent), [], draftPassOptions)});
         combined(attempt);
         await save(record, directory);

@@ -68,6 +68,50 @@ edit does not change its reviewer; explicit reviewer, model, or effort flags sti
 override and are recorded as intentional changes. A new logical round resolves the
 current alternatives again.
 
+### Subscription exhaustion
+
+Optional on a matched alternative, for both code and draft review:
+
+```json
+{
+  "when": {"model": "writer-"},
+  "reviewer": "claude",
+  "model": "primary",
+  "effort": "medium",
+  "personas": {"confirmation": {"model": "confirmation-model", "effort": "high"}},
+  "onQuotaExhausted": {
+    "reviewer": "opencode",
+    "model": "opencode-go/standard-model",
+    "effort": "high",
+    "contributor": {
+      "projects": ["daybook"],
+      "reviewer": "opencode",
+      "model": "opencode-go/example-contributor"
+    }
+  }
+}
+```
+
+Replace the example IDs with installed models. The first matching alternative alone can
+authorize a switch. An explicit reviewer, model or effort flag pins the selection. Only a
+Claude first-party subscription error with the structured `usage_limit_reached` code can
+switch a primary pass. Generic throttling, invalid output and coverage failures still fail.
+One switch per affected pass keeps the same inputs and round. A fallback failure ends the
+attempt. Evidence names both selections. A code retry keeps the last attempted tuple and
+any unspent saved eligibility. A fresh logical round resolves the configured primary again.
+
+Contributor endpoints allow training on review data. Omit `contributor` to disable this
+route. Listing a project declares its committed and proposed code shareable. Drafts always
+use the ordinary fallback. Implementation and confirmation require a unique registered
+checkout and an exact blob match in the published integration tree for every supplementary
+document, prior note, serialized obligation and guidance entry. Keep the local
+`refs/remotes/origin/<integration-branch>` current. A private item alone ordinarily rules
+out Contributor. Missing proof, unsupported trees (including symlinks), an unavailable
+isolated view or missing Go credentials select the ordinary fallback before launch.
+The isolated reviewer reads only materialized committed files and prepared diffs, with
+portable context labels, a fresh home and only the Go account. A pinned Contributor pass
+fails if no longer eligible. There is no third attempt or automatic billing change.
+
 ## Change classes and policy authority
 
 Classes waive eligible findings, never files or whole review ranges. With no configured

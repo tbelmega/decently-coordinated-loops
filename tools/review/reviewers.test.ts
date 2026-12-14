@@ -486,3 +486,21 @@ describe("buildKiroArgs", () => {
     expect(args[args.indexOf("--effort") + 1]).toBe("high");
   });
 });
+
+describe("Claude subscription signal", () => {
+  const envelope = {type:"result",subtype:"success",is_error:true,api_error_status:429,
+    api_error_type:"rate_limit_error",api_error_origin:"first_party",api_error:"usage_limit_reached"};
+  for (const window of ["5-hour", "weekly", "model-specific"]) {
+    test("recognizes the structured code for "+window+" limits", () => {
+      expect(()=>parseClaudeOutput(JSON.stringify({...envelope,result:"You've hit your "+window+" limit"}))).toThrow("usage_limit_reached");
+    });
+  }
+  test("never promotes ordinary errors or echoed quota text", () => {
+    for (const fields of [{api_error:"overloaded"}, {api_error_status:401}, {api_error_origin:"proxy"},
+        {api_error:"insufficient_credit"}, {api_error_type:"timeout"}, {structured_output:{summary:"partial"}}, {type:"assistant"}]) {
+      expect(()=>parseClaudeOutput(JSON.stringify({...envelope,...fields,result:"You've hit your 5-hour limit"}))).toThrow("claude review reported an error");
+    }
+    expect(parseClaudeOutput(JSON.stringify({is_error:false,structured_output:{summary:"usage_limit_reached"}})).review)
+      .toEqual({summary:"usage_limit_reached"});
+  });
+});

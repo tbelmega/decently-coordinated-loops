@@ -98,6 +98,19 @@ export function usageTokens(usage: unknown): ReviewerTokens | undefined {
   };
 }
 
+export class SubscriptionExhausted extends Error {
+  constructor() { super("Claude subscription usage_limit_reached"); }
+}
+
+function exhausted(value: unknown): boolean {
+  if (typeof value !== "object" || !value) return false;
+  const result = value as Record<string, unknown>;
+  return result.type === "result" && result.subtype === "success" && result.is_error === true &&
+    result.api_error_status === 429 && result.api_error_type === "rate_limit_error" &&
+    result.api_error_origin === "first_party" && result.api_error === "usage_limit_reached" &&
+    result.structured_output === undefined;
+}
+
 /** claude -p --output-format json envelope. Prefers the parsed `structured_output`
  * (present when --json-schema is honored); falls back to parsing the `result` text.
  * Usage is taken from the envelope's `usage` when present. */
@@ -105,6 +118,7 @@ export function parseClaudeOutput(stdout: string): ReviewerInvocation {
   const envelope = JSON.parse(stdout);
   if (envelope && typeof envelope === "object") {
     const record = envelope as Record<string, unknown>;
+    if (exhausted(record)) throw new SubscriptionExhausted();
     if (record.is_error) throw new Error(`claude review reported an error: ${String(record.result ?? "")}`);
     const tokens = usageTokens(record.usage);
     if (record.structured_output !== undefined) {
@@ -345,6 +359,15 @@ function runCaptured(
       rejectPromise(new Error(`could not run ${tool} (${bin}): ${error.message}`));
     });
     child.on("close", (code) => {
+      if (tool === "claude" && code === 1 && stdoutBytes <= MAX_OUTPUT_BYTES) {
+        let envelope: unknown;
+        try { envelope = JSON.parse(Buffer.concat(chunks).toString("utf8")); }
+        catch { /* Malformed output retains the ordinary exit failure. */ }
+        if (exhausted(envelope)) {
+          rejectPromise(new SubscriptionExhausted());
+          return;
+        }
+      }
       if (code !== 0) {
         rejectPromise(new Error(`${tool} exited with code ${code ?? "unknown"}`));
         return;
@@ -596,6 +619,14 @@ export function openCodeReviewEnv(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
     OPENCODE_PURE: "1",
     OPENCODE_CONFIG_CONTENT: openCodeReadOnlyConfig(),
   };
+}
+
+/** Contributor input is fully prepared from frozen public blobs before launch.
+ * Never load the normal working directory, extra user config or other profiles. */
+export async function invokePublicOpenCode(request: ReviewRequest, diffs: RangeDiff[], env: NodeJS.ProcessEnv): Promise<ReviewerInvocation> {
+  const prompt = promptWithSchema(promptWithRangeDiffs(request.prompt, diffs));
+  return parseOpenCodeEvents(await runCaptured(resolveBin(opencode), buildOpenCodeArgs(request),
+    request.cwd, "opencode", prompt, openCodeReviewEnv(env)));
 }
 
 const opencode: Reviewer = {

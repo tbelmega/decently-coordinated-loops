@@ -1,3 +1,4 @@
+import {quotaFixture, quotaRoute} from "./quota-fixture.ts";
 import { describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { spawnSync, type SpawnSyncReturns } from "node:child_process";
@@ -518,4 +519,55 @@ describe("draft review CLI", () => {
     expect(result.status).not.toBe(0);
     expect(existsSync(f.recordPath)).toBe(false);
   });
+});
+
+test("draft exhaustion uses the ordinary fallback in the same round and persists the switch", () => {
+  const fake = quotaFixture();
+  const f = fixture({
+    alternatives: [
+      {
+        ...quotaRoute,
+        onQuotaExhausted: {
+          ...quotaRoute.onQuotaExhausted,
+          contributor: {projects: [project], reviewer: "opencode", model: "opencode-go/example-contributor"},
+        },
+      },
+    ],
+  });
+  const result = start(f, ["--implementer-model", "writer"], fake.env);
+  expect(result.status).toBe(0);
+  expect(f.run("draft-status").stdout).toContain("rounds=1");
+  expect(readFileSync(f.markdownPath, "utf8")).toContain("usage\\_limit\\_reached");
+  expect(completedAttempts(f)[0].passes).toMatchObject([
+    {switchedFrom: {reason: "usage_limit_reached"}},
+    {switchedFrom: {reason: "usage_limit_reached"}},
+    {switchedFrom: {reason: "usage_limit_reached"}},
+  ]);
+  expect(readFileSync(fake.log, "utf8")).not.toContain("example-contributor");
+});
+
+test("draft failure records the attempted fallback without consuming the round", () => {
+  const f = fixture({alternatives: [quotaRoute]});
+  const fake = quotaFixture();
+  writeFileSync(fake.fail, "");
+  expect(start(f, ["--implementer-model", "writer"], fake.env).status).toBe(1);
+  expect(f.run("draft-status").stdout).toContain("rounds=0");
+  expect(completedAttempts(f)[0].planned).toMatchObject([
+    {model: "opencode-go/secondary", switchedFrom: {model: "primary"}},
+    {model: "primary"},
+    {model: "primary"},
+  ]);
+  expect(readFileSync(f.markdownPath, "utf8")).toContain("usage\\_limit\\_reached");
+});
+test("draft rejects a pinned Contributor model before launch", () => {
+  const f = fixture({alternatives: [quotaRoute]});
+  const fake = quotaFixture();
+  expect(
+    start(
+      f,
+      ["--implementer-model", "writer", "--reviewer", "opencode", "--model", "opencode-go/example-contributor"],
+      fake.env,
+    ).status,
+  ).toBe(1);
+  expect(existsSync(fake.log)).toBe(false);
 });

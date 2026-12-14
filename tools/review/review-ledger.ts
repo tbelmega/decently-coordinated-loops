@@ -1,3 +1,4 @@
+import {quotaEvidence, switchLabel} from "./quota.ts";
 // The review ledger: the validated, append-only record of review rounds and the
 // agent's per-finding dispositions. The JSON ledger is machine state; the Markdown
 // render is the human surface. The invariant inventory and churn decision live in
@@ -717,6 +718,7 @@ function parseRoutingEvidence(input: unknown, path: string): ReviewRoutingEviden
       return {
         pass: pass.pass,
         reviewer: pass.reviewer,
+        ...quotaEvidence(pass),
         ...(model ? {model} : {}),
         ...(effort ? {effort} : {}),
       };
@@ -1685,7 +1687,7 @@ function renderRouting(routing: ReviewRoutingEvidence): string {
     ? `alternative ${routing.selection.index}`
     : "default";
   const passes = routing.finalPasses.map((pass) =>
-    `${pass.pass}=${pass.reviewer}/${pass.model ?? "default"}/${pass.effort ?? "default"}`,
+    `${pass.pass}=${switchLabel(pass)}${pass.reviewer}/${pass.model ?? "default"}/${pass.effort ?? "default"}`,
   ).join(", ");
   const shadow = routing.shadowPasses?.map((pass) =>
     `${pass.pass}=${pass.reviewer}/${pass.model ?? "default"}/${pass.effort ?? "default"}`,

@@ -1,3 +1,4 @@
+import {parseQuota, type QuotaFallback} from "./review/quota.ts";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import {isReviewerId, reviewerIds, type ReviewerId} from "./review/reviewers.ts";
@@ -152,6 +153,7 @@ export interface ReviewAlternativePersonaOverride {
 }
 
 export interface ReviewAlternativeConfig {
+  onQuotaExhausted?: QuotaFallback;
   when: ReviewImplementerIdentity;
   reviewer: ReviewerId;
   model?: string;
@@ -497,7 +499,7 @@ function validateReviewClasses(classes: unknown, label: string): void {
 
 function validateReviewAlternatives(alternatives: unknown, label: string): void {
   if (!Array.isArray(alternatives)) throw new Error(`${label} must be an array`);
-  const allowedEntryKeys = new Set(["when", "reviewer", "model", "effort", "personas"]);
+  const allowedEntryKeys = new Set(["when", "reviewer", "model", "effort", "personas", "onQuotaExhausted"]);
   const allowedConditionKeys = new Set(["harness", "model", "effort"]);
   for (const [index, entry] of alternatives.entries()) {
     const path = `${label}[${index}]`;
@@ -529,6 +531,7 @@ function validateReviewAlternatives(alternatives: unknown, label: string): void 
         throw new Error(`${path}.${key} must be a non-empty string when present`);
       }
     }
+    if (candidate.onQuotaExhausted !== undefined) parseQuota(candidate.onQuotaExhausted, `${path}.onQuotaExhausted`);
     if (candidate.personas !== undefined) validateReviewAlternativePersonas(candidate.personas, `${path}.personas`);
   }
 }
@@ -735,6 +738,13 @@ export function loadConfig(root: string): LoopsConfig {
     projects: validateProjects(raw.projects ?? base.projects, trackers),
     review: validateReviewConfig(raw.review ?? base.review),
   };
+  for (const review of [config.review, ...Object.values(config.projects).map(project => project.review)]) {
+    for (const route of review?.alternatives ?? []) {
+      for (const project of route.onQuotaExhausted?.contributor?.projects ?? []) {
+        if (!Object.hasOwn(config.projects, project)) throw new Error(`unknown Contributor project: ${project}`);
+      }
+    }
+  }
   try {
     const agentsDoc = validateAgentsDoc((raw as { agentsDoc?: unknown }).agentsDoc, "agentsDoc");
     if (agentsDoc !== undefined) config.agentsDoc = agentsDoc;
