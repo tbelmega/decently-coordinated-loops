@@ -29,7 +29,11 @@ thread since the point came up, or never read the material behind it.
 
 ## Each question
 
-- One question per message or structured prompt.
+- Use the harness's native interactive question tool whenever available. Examples include
+  Claude Code's `AskUserQuestion`, Codex's `request_user_input` or `request_user_input_async`,
+  Antigravity's `ask_question`, and Grok Build's `ask_user_question`.
+- If no equivalent tool is available, ask in plain chat. Ask exactly one question per tool
+  call or message, even when the tool supports several.
 - It stands on its own. In a few plain sentences: what the point is, where it came from, and why
   it needs their call. Define any term the user did not introduce.
 - Never refer to something they would have to look up: no finding or ticket IDs, no "option B
