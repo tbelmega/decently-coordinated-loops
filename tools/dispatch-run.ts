@@ -712,20 +712,14 @@ function holdLock(root: string): void {
   if (!refreshLock(root)) throw new LockLost();
 }
 
-/** Checks and renews the data repo lock before every T3 Code call, so a tick never acts
- * on a lock it lost. */
-function starterWithHeartbeat(starter: ThreadStarter, root: string): ThreadStarter {
+/** Legacy entries use the local T3 client instead of a worker route. */
+function guardedStarter(starter: ThreadStarter, check: () => void): ThreadStarter {
   return {
-    start: (request) => (holdLock(root), starter.start(request)),
-    list: (project) => (holdLock(root), starter.list(project)),
-    show: (threadId) => (holdLock(root), starter.show(threadId)),
-    send: (threadId, message) => (holdLock(root), starter.send(threadId, message)),
+    start: (request) => (check(), starter.start(request)),
+    list: (project) => (check(), starter.list(project)),
+    show: (threadId) => (check(), starter.show(threadId)),
+    send: (threadId, message) => (check(), starter.send(threadId, message)),
   };
-}
-
-/** The same for every command run on a worker. */
-function remoteWithHeartbeat(remote: Remote, root: string): Remote {
-  return { run: (route, words, options) => (holdLock(root), remote.run(route, words, options)) };
 }
 
 function openSession(deps: RunDeps, config: LoopsConfig, mode: Session["mode"], previous?: WorkerRoster | null): Session | string {
@@ -741,11 +735,25 @@ function openSession(deps: RunDeps, config: LoopsConfig, mode: Session["mode"], 
   }
   const problem = localExecutablesProblem(deps.root, dispatch, deps.home, !deps.starter);
   if (problem) return problem;
-  const local = deps.starter ?? t3Starter(expandHome(dispatch.t3.bin, deps.home ?? process.env.HOME ?? ""));
-  const remote = guarded(deps.remote ?? remoteRunner(), guardRoots(deps, config), roster);
-  // plan and status hold no lock; a tick checks its lock before every call.
-  if (mode === "read") return { deps, config, dispatch, roster, mode, eligible, remote, local };
-  return { deps, config, dispatch, roster, mode, eligible, remote: remoteWithHeartbeat(remote, deps.root), local: starterWithHeartbeat(local, deps.root) };
+  // Every path to a worker, including legacy local observation, checks the
+  // current roster just before contact. Only writers have a lock to renew.
+  function beforeCommand(route: Pick<Route, "host" | "ssh">): void {
+    if (mode !== "read") holdLock(deps.root);
+    if (roster && !roster()(route)) {
+      throw new RosterError("worker roster changed before contacting " + route.host);
+    }
+  }
+  const starter = deps.starter ?? t3Starter(expandHome(dispatch.t3.bin, deps.home ?? process.env.HOME ?? ""));
+  const local = guardedStarter(starter, () => beforeCommand({ host: dispatch.host }));
+  const runner = deps.remote ?? remoteRunner();
+  const guard = guardRoots(deps, config);
+  const remote: Remote = {
+    run(route, words, options) {
+      beforeCommand(route);
+      return runner.run(route, words, { ...options, guard });
+    },
+  };
+  return { deps, config, dispatch, roster, mode, eligible, remote, local };
 }
 
 /** Where no configured executable may resolve on any host: every project repository, and the
@@ -766,18 +774,6 @@ function excluded(session: Session, entry: DispatchEntry): boolean {
   if (!session.eligible) return false;
   const route = entry.route ?? { host: session.dispatch.host };
   return (entry.worker !== undefined && entry.worker !== route.host) || !session.eligible(route);
-}
-
-function guarded(remote: Remote, roots: string[], roster: WorkerRoster | null): Remote {
-  return {
-    run(route, words, options) {
-      // A tick can span several minutes. Recheck even after a successful probe.
-      if (roster && !roster()(route)) {
-        throw new RosterError("worker roster changed before contacting " + route.host);
-      }
-      return remote.run(route, words, { ...options, guard: roots });
-    },
-  };
 }
 
 function withRosterErrors(deps: RunDeps, run: () => number): number {

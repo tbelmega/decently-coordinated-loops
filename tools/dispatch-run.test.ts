@@ -2409,6 +2409,28 @@ describe("worker roster", () => {
     expect(worker.commands().length).toBeGreaterThan(calls.length);
   });
 
+  test("legacy local observations recheck eligibility between T3 calls", () => {
+    const b = board({});
+    const path = roster(b, "local " + HOST + " approved,ready");
+    const entries = ["a", "b"].map(slug => ({
+      slug, project: HOUSEHOLD, kind: "verify", lane: "claude", phase: "running", threadId: slug, token: "d-" + slug,
+    }));
+    writeFileSync(b.statePath, JSON.stringify({ version: 1, entries }));
+    const starter = b.deps().starter!;
+    const calls: string[] = [];
+    const deps = b.deps({ starter: {
+      ...starter,
+      show(id) {
+        calls.push(id);
+        writeFileSync(path, "# controller offline");
+        return starter.show(id);
+      },
+    } });
+    expect(runStatus(deps)).toBe(2);
+    expect(calls).toEqual(["a"]);
+    expect(b.out.join("\n")).toContain("ERROR=worker roster changed");
+  });
+
   test("a roster withdrawal between probes stops the next command", () => {
     const b = board({}, {}, { remote: ["worker-a", "worker-b"] });
     const path = roster(b, "agent@worker-a worker-a approved,ready\nagent@worker-b worker-b approved,ready");
