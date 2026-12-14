@@ -58,7 +58,9 @@ function impact(value = ""): string {
 /**
  * Count each completed run and each confirmed candidate once within a project.
  * A publication supersedes its queue entry, a dispute suppresses both, and only
- * the confirming run assigns a week. A broken or unfinished row never erases
+ * a recorded confirmation takes priority over a resumed filing. Fall back to
+ * a completed publication, then a recorded legacy run. Published findings
+ * without a date stay visible outside totals. An unfinished row never erases
  * other rows. Keep undated findings outside totals, old findings separate,
  * and uncertain fixes visible. Only impact text and configured issue URLs
  * cross the Slack boundary, never evidence or diagnostics.
@@ -108,29 +110,30 @@ function projectReport(root: string, project: string, hunt: HuntConfig, week: We
   const result = {
     runs: [...runs.values()].filter(date => date >= week.start && date <= week.end).length,
     questions: rows("## Open questions", 7).length, disputes: disputes.size,
-    fixed: [] as string[], waiting: [] as string[], unverified: [] as string[], earlier: [] as string[],
+    fixed: [] as string[], waiting: [] as string[], unverified: [] as string[], earlier: [] as string[], undated: [] as string[],
   };
   let fixes: FixLookup | undefined;
   for (const f of findings.values()) {
-    let date: string | undefined;
-    try {
-      let token = f.run;
-      const path = ["hunt", project, "candidates", f.id + ".md"];
-      if (existsSync(join(root, ...path))) {
+    let date = f.run ? runs.get(f.run) : undefined;
+    const path = ["hunt", project, "candidates", f.id + ".md"];
+    if (existsSync(join(root, ...path))) {
+      try {
         const record = read(root, ...path);
         const confirmed = /^Confirming firing: `?([\w.-]+)`? *$/m.exec(record)?.[1];
-        // Legacy records have only the firing in the Found section or filing outcome.
-        const found = record.split("\n## Proven")[0];
-        const legacy = [...found.matchAll(/\bfiring\s*:?\s*`?([\w.-]+)/gi)]
-          .map(match => match[1].replace(/\.$/, "")).find(value => runs.has(value));
-        token = confirmed ?? token ?? legacy;
+        // A run can stop before recording its token. A later completed run
+        // can still publish that finding, even with no readable candidate.
+        date = (confirmed ? runs.get(confirmed) : undefined) ?? date;
+        if (!date) {
+          const found = record.split("\n## Proven")[0];
+          date = [...found.matchAll(/\bfiring\s*:?\s*`?([\w.-]+)/gi)]
+            .map(match => runs.get(match[1].replace(/\.$/, ""))).find(Boolean);
+        }
+      } catch {
+        // Retain the independently recorded filing date.
       }
-      if (token) date = runs.get(token);
-    } catch {
-      // A checkpoint may be visible before the confirming run is recorded.
     }
-    if (!date) { incomplete++; continue; }
-    if (date > week.end) continue;
+    if (!date && !f.issue) { incomplete++; continue; }
+    if (date && date > week.end) continue;
     let item;
     let unreadable = false;
     try {
@@ -146,7 +149,8 @@ function projectReport(root: string, project: string, hunt: HuntConfig, week: We
     const issue = f.issue ? "https://github.com/" + hunt.issues.github + "/issues/" + f.issue : "unticketed";
     const mismatch = item && !!fix !== onBoard && fix !== undefined ? " (board mismatch)" : "";
     const line = project + " · " + f.severity + " · " + impact(f.summary ?? item?.title) + " · " + issue + (fix ? " · " + fix : "") + mismatch;
-    if (date >= week.start) result[status].push(line);
+    if (!date) result.undated.push(status + " · " + line);
+    else if (date >= week.start) result[status].push(line);
     else if (!fix || (fix >= week.start && fix <= week.end)) result.earlier.push(status + " · " + line);
   }
   return { ...result, incomplete };
@@ -195,7 +199,8 @@ function render(options: Options, projects: string[], week: Week, marker: string
   }
   const section = (name: string, lines: string[]) => lines.length ? ["", name + " (" + lines.length + ")", ...lines.map(line => "• " + line)] : [];
   const lines = [headline.join(" · "), ...breakdown, ...section("Fixed", fixed), ...section("Waiting for a fix", waiting),
-    ...section("Unverified", unknown), ...section("Earlier findings", earlier)];
+    ...section("Unverified", unknown), ...section("Earlier findings", earlier),
+    ...section("Undated findings", reports.flatMap(r => r.undated))];
   const footer = "\n\n" + marker;
   let text = "";
   for (const line of lines) {

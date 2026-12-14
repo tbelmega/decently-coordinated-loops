@@ -183,3 +183,33 @@ test("the first commit on a merged side branch takes the integration date", () =
     expect(lookup(20)).toBe("2020-03-10");
   } finally { for (const r of [local, remote]) rmSync(r.dir, { recursive: true }); }
 });
+
+test("resumed publication uses a completed filing run only if confirmation was never recorded", () => {
+  const repo = fixtureRepo();
+  try {
+    const hunts = config();
+    delete hunts[integration];
+    const files: Record<string, string> = {};
+    const rows = ["stopped", "original", "undated"].map((token, i) => {
+      const id = "event-" + i;
+      files["hunt/" + calendar + "/candidates/" + id + ".md"] = "Confirming firing: " + token;
+      return "| 1 | " + id + " | P1 | " + calendar + "-" + id + " | #" + (20 + i) + " | 2026-12-08 | | | none | yes | auto | | | | |";
+    });
+    files["hunt/" + calendar + ".md"] = ledgerTemplate(calendar).replace("## Minor findings", rows.join("\n") + "\n## Minor findings") +
+      "| 2026-12-01 | original | abc | src | logic | - | queued | - |\n" +
+      "| 2026-12-08 | resumed | abc | src | logic | - | filed " + calendar + "-event-0, filed " + calendar + "-event-1 | - |\n";
+    repo.commit(files);
+    const reports: string[] = [];
+    for (const now of [monday, new Date("2026-12-21T08:00Z")]) {
+      weeklyReports({ root: repo.dir, statePath: join(repo.dir, "state"), now, hunts,
+        fixes: () => () => null, post: (_, msg) => { reports.push(msg.text); }, out: () => {} });
+    }
+    expect(reports[0]).toContain("1 hunt · 1 bug found · 0 fixed · 1 waiting");
+    expect(reports[0]).toMatch(/Waiting for a fix \(1\)[^]*issues\/20[^]*Earlier findings \(1\)[^]*issues\/21/);
+    expect(reports[1]).toContain("Earlier findings (2)");
+    for (const text of reports) {
+      expect(text).toContain("Undated findings (1)");
+      expect(text).toContain("issues/22");
+    }
+  } finally { rmSync(repo.dir, { recursive: true }); }
+});
