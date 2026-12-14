@@ -25,6 +25,11 @@ function minimal(extra: Record<string, unknown> = {}): Record<string, unknown> {
 }
 
 describe("validateDispatchConfig", () => {
+  test("a controller policy can be required without naming its file on the board", () => {
+    expect(validateDispatchConfig(minimal({ requireWorkerRoster: true })).requireWorkerRoster).toBe(true);
+    expect(() => validateDispatchConfig(minimal({ requireWorkerRoster: "yes" }))).toThrow("must be a boolean");
+  });
+
   test("fills the documented defaults", () => {
     const config = validateDispatchConfig(minimal());
     expect(config).toEqual({

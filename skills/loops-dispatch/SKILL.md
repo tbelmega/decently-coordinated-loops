@@ -181,6 +181,22 @@ follows loops-pickup → Dispatched item. Absent or `enabled: false`, it starts 
   any kind at once (`kinds` narrows which), and only in a tick where it answers SSH. A
   worker that does not answer keeps every claim it holds and gets nothing new. The control
   host runs no job unless it is listed as a worker itself (an entry without `ssh`).
+- **Optional worker roster.** To restrict every dispatch checkout on a controller account,
+  create `~/.config/dcl/worker-roster.json` there, for example
+  `{"path":"/etc/dispatch/hosts","flags":{"ready":"require","offline":"deny","limited":"ignore"}}`.
+  The absolute path names a local text file. Each active line is an SSH destination
+  (`local` for the controller), a unique worker host and optional comma-separated flags,
+  separated by whitespace, e.g. `agent@worker-a worker-a ready,limited`. Blank lines and
+  comments from `#` to end of line are skipped. A host must match its exact destination, carry
+  every required flag and no denied flag. Declare even ignored flags. Duplicate hosts or
+  destinations, unknown flags, unreadable rosters and malformed policies stop worker
+  operations. Set `dispatch.requireWorkerRoster: true` in `loops.json` after updating the
+  controller to refuse worker operations if the policy file itself is missing. Otherwise
+  a missing policy leaves the normal worker list in effect. An installed policy always applies.
+  The roster can only restrict that list. Comment out a host to prevent probes and hold
+  saved claims without contacting it (including in plan and status). Restore its line to
+  resume observation. Already launched jobs are not stopped. Standalone pipeline watches
+  do not use workers.
 - **The kind of work picks the executor** (`dispatch.executors`). Each of `build`,
   `verify` and `merge` takes a T3 thread (`{"type":"t3","lane":"…"}`), Claude Code
   (`{"type":"claude-cli","lane":"claude"}`) or Codex (`{"type":"codex-cli","model":"…"}`).

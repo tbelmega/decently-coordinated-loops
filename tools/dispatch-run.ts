@@ -31,6 +31,7 @@ import { fileURLToPath } from "node:url";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { activeClaimToken, applyItemEdit, readClaimFields, type ClaimFieldValues, type ItemEdit } from "./claim.ts";
 import { loadConfig, projectLifecycle, type LoopsConfig } from "./config.ts";
+import { RosterError, workerRoster, type WorkerEligibility, type WorkerRoster } from "./dispatch-roster.ts";
 import type { DispatchConfig, DispatchWorker } from "./dispatch-config.ts";
 import { boardWrite, git, repairClone, syncCheckout, TreeReadError, type PlannedWrite, type Reader, type WriteOptions, type WriteOutcome } from "./dispatch-git.ts";
 import {
@@ -325,6 +326,9 @@ interface Session {
   config: LoopsConfig;
   dispatch: DispatchConfig;
   remote: Remote;
+  roster: WorkerRoster | null;
+  mode: "read" | "tick" | "watch";
+  eligible?: WorkerEligibility;
   /** The local `t3` command, for legacy entries on the control host. */
   local: ThreadStarter;
 }
@@ -618,6 +622,7 @@ function huntUnauthorized(session: Session, entry: DispatchEntry): string | null
 
 /** `startedThisTick`: the hunt entry's thread was started by the tick deciding now. */
 function decide(session: Session, entry: DispatchEntry, readOnly = false, startedThisTick = false): ObserveDecision {
+  if (excluded(session, entry)) return { action: "keep", note: "roster-excluded" };
   // A hunt claims no item, so no item file is read for it.
   if (entry.kind === "hunt") {
     if (isJob(entry)) {
@@ -723,15 +728,24 @@ function remoteWithHeartbeat(remote: Remote, root: string): Remote {
   return { run: (route, words, options) => (holdLock(root), remote.run(route, words, options)) };
 }
 
-function openSession(deps: RunDeps, config: LoopsConfig, readOnly: boolean): Session | string {
-  const dispatch = config.dispatch!;
+function openSession(deps: RunDeps, config: LoopsConfig, mode: Session["mode"], previous?: WorkerRoster | null): Session | string {
+  let dispatch = config.dispatch!;
+  const roster = mode === "watch" ? null : previous ?? workerRoster(deps.home);
+  if (mode !== "watch" && dispatch.requireWorkerRoster && !roster) {
+    return "worker roster: required controller policy ~/.config/dcl/worker-roster.json is missing";
+  }
+  const eligible = roster?.();
+  if (eligible) {
+    dispatch = { ...dispatch, workers: dispatch.workers.filter(eligible) };
+    config = { ...config, dispatch };
+  }
   const problem = localExecutablesProblem(deps.root, dispatch, deps.home, !deps.starter);
   if (problem) return problem;
   const local = deps.starter ?? t3Starter(expandHome(dispatch.t3.bin, deps.home ?? process.env.HOME ?? ""));
-  const remote = guarded(deps.remote ?? remoteRunner(), guardRoots(deps, config));
+  const remote = guarded(deps.remote ?? remoteRunner(), guardRoots(deps, config), roster);
   // plan and status hold no lock; a tick checks its lock before every call.
-  if (readOnly) return { deps, config, dispatch, remote, local };
-  return { deps, config, dispatch, remote: remoteWithHeartbeat(remote, deps.root), local: starterWithHeartbeat(local, deps.root) };
+  if (mode === "read") return { deps, config, dispatch, roster, mode, eligible, remote, local };
+  return { deps, config, dispatch, roster, mode, eligible, remote: remoteWithHeartbeat(remote, deps.root), local: starterWithHeartbeat(local, deps.root) };
 }
 
 /** Where no configured executable may resolve on any host: every project repository, and the
@@ -748,8 +762,32 @@ function guardRoots(deps: RunDeps, config: LoopsConfig): string[] {
   return roots;
 }
 
-function guarded(remote: Remote, roots: string[]): Remote {
-  return { run: (route, words, options) => remote.run(route, words, { ...options, guard: roots }) };
+function excluded(session: Session, entry: DispatchEntry): boolean {
+  if (!session.eligible) return false;
+  const route = entry.route ?? { host: session.dispatch.host };
+  return (entry.worker !== undefined && entry.worker !== route.host) || !session.eligible(route);
+}
+
+function guarded(remote: Remote, roots: string[], roster: WorkerRoster | null): Remote {
+  return {
+    run(route, words, options) {
+      // A tick can span several minutes. Recheck even after a successful probe.
+      if (roster && !roster()(route)) {
+        throw new RosterError("worker roster changed before contacting " + route.host);
+      }
+      return remote.run(route, words, { ...options, guard: roots });
+    },
+  };
+}
+
+function withRosterErrors(deps: RunDeps, run: () => number): number {
+  try {
+    return run();
+  } catch (error) {
+    if (!(error instanceof RosterError)) throw error;
+    deps.out("ERROR=" + error.message);
+    return 2;
+  }
 }
 
 function offLine(deps: RunDeps): number {
@@ -765,13 +803,17 @@ function legacyLine(deps: RunDeps, state: DispatchState): void {
 /** `plan`: what a tick would do, computed from the checkout as it is. Changes nothing on
  * the board, in the state file or on any worker. */
 export function runPlan(deps: RunDeps, opts: { host?: string }): number {
+  return withRosterErrors(deps, () => runPlanChecked(deps, opts));
+}
+
+function runPlanChecked(deps: RunDeps, opts: { host?: string }): number {
   if (!deps.config.dispatch) return offLine(deps);
   const problem = hostProblem(deps.config.dispatch, opts.host);
   if (problem) {
     deps.out(`ERROR=${problem}`);
     return 2;
   }
-  const session = openSession(deps, deps.config, true);
+  const session = openSession(deps, deps.config, "read");
   if (typeof session === "string") {
     deps.out(`ERROR=${session}`);
     return 2;
@@ -895,7 +937,7 @@ class Tick {
       this.stop("disabled", false);
       return false;
     }
-    const session = openSession(this.deps, config, false);
+    const session = openSession(this.deps, config, this.session.mode, this.session.roster);
     if (typeof session === "string") {
       this.deps.out(`ERROR=${session}`);
       this.stop("configuration refused", true);
@@ -1927,6 +1969,10 @@ function writeControl(
 
 /** `tick`: observe, clean up, probe, plan, claim and start. */
 export function runTick(deps: RunDeps, opts: { host?: string; init?: boolean }): number {
+  return withRosterErrors(deps, () => runTickChecked(deps, opts));
+}
+
+function runTickChecked(deps: RunDeps, opts: { host?: string; init?: boolean }): number {
   if (deps.config.dispatchError) {
     const fetched = refetchRefusedConfig(deps);
     if (typeof fetched === "number") return fetched;
@@ -1969,7 +2015,7 @@ export function runTick(deps: RunDeps, opts: { host?: string; init?: boolean }):
       return 1;
     }
 
-    const session = openSession(deps, deps.config, false);
+    const session = openSession(deps, deps.config, "tick");
     if (typeof session === "string") {
       deps.out(`ERROR=${session}`);
       return 2;
@@ -2043,7 +2089,7 @@ export function runWatch(deps: RunDeps, opts: { host?: string }): number {
       deps.out(`ERROR=could not bring the clone up to date: ${synced.ok ? "fast-forward failed" : synced.detail}`);
       return 1;
     }
-    const session = openSession(deps, deps.config, false);
+    const session = openSession(deps, deps.config, "watch");
     if (typeof session === "string") {
       deps.out(`ERROR=${session}`);
       return 2;
@@ -2105,8 +2151,12 @@ function threadStatus(thread: ThreadObservation): string {
 /** `status`: dispatched items and running hunts with worker, executor, thread or job, and item state;
  * cooldowns and pause flags. */
 export function runStatus(deps: RunDeps): number {
+  return withRosterErrors(deps, () => runStatusChecked(deps));
+}
+
+function runStatusChecked(deps: RunDeps): number {
   if (!deps.config.dispatch) return offLine(deps);
-  const session = openSession(deps, deps.config, true);
+  const session = openSession(deps, deps.config, "read");
   if (typeof session === "string") {
     deps.out(`ERROR=${session}`);
     return 2;
@@ -2124,7 +2174,8 @@ export function runStatus(deps: RunDeps): number {
   legacyLine(deps, stored);
   for (const entry of stored.entries) {
     let run: string;
-    if (isJob(entry)) {
+    if (excluded(session, entry)) run = "roster-excluded";
+    else if (isJob(entry)) {
       const job = peekJob(session, entry);
       const jobText =
         job.kind === "job"

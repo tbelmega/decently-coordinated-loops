@@ -73,6 +73,7 @@ export interface DispatchConfig {
   codex: DispatchCodexConfig;
   huntExecutor?: "t3" | "claude-cli";
   lanes: DispatchLane[];
+  requireWorkerRoster?: boolean;
   workers: DispatchWorker[];
   executors: Record<ItemKind, DispatchExecutor>;
 }
@@ -91,6 +92,7 @@ const TOP_KEYS = [
   "codex",
   "huntExecutor",
   "lanes",
+  "requireWorkerRoster",
   "workers",
   "executors",
   // Read by the status report alone (dispatch-slack.ts): a mistake in it must not stop a run.
@@ -105,7 +107,7 @@ const REMOVED_LIMITS = ["maxThreads", "maxPerProject"] as const;
 const REMOVED_LIMIT_MESSAGE = "was removed: worker slots are the only limit (set workers[].slots)";
 
 /** A host token as slot names use it: lowercase letters, digits and inner hyphens. */
-const HOST_PATTERN = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/;
+export const HOST_PATTERN = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -298,6 +300,9 @@ export function validateDispatchConfig(raw: unknown, projectRepos: readonly stri
     throw new Error(`${label}.huntExecutor must be "t3" or "claude-cli"`);
   }
   const lanes = validateLanes(raw.lanes, `${label}.lanes`);
+  if (raw.requireWorkerRoster !== undefined && typeof raw.requireWorkerRoster !== "boolean") {
+    throw new Error(`${label}.requireWorkerRoster must be a boolean`);
+  }
   const workers = validateWorkers(raw.workers, `${label}.workers`, host, projectRepos);
   const executors = validateExecutors(raw.executors, `${label}.executors`, lanes);
 
@@ -318,6 +323,7 @@ export function validateDispatchConfig(raw: unknown, projectRepos: readonly stri
     codex,
     ...(raw.huntExecutor === undefined ? {} : { huntExecutor: raw.huntExecutor }),
     lanes,
+    ...(raw.requireWorkerRoster === undefined ? {} : { requireWorkerRoster: raw.requireWorkerRoster }),
     workers,
     executors,
   };

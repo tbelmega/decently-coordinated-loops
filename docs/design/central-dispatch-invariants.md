@@ -80,7 +80,9 @@ pause excludes every other writer of the checkout.
     refuses when it arrives. A T3 thread found later than its release is harmless: it got
     only the handshake, and work is sent only by the program.
 17. Observation uses the route stored on the entry, so editing or removing a worker in
-    config never redirects a live entry.
+    config never redirects a live entry. A controller roster restricts both probes and
+    stored routes by host and destination. Excluded entries retain their claims without
+    observation. Recheck the roster before each worker command, even after a cached probe.
 18. Before acting on a stopped thread or job (continue, resume, park) the clone is fetched
     again and the item re-read; a line under the claim token ends the entry whatever the
     process state.

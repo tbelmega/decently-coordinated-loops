@@ -2360,3 +2360,117 @@ describe("pipeline watch", () => {
     expect(calls.shell).toEqual([]);
   }, PIPELINE_TICK_TIMEOUT_MS);
 });
+
+describe("worker roster", () => {
+  function roster(b: Board, text: string): string {
+    const path = join(b.localHome, "hosts.txt");
+    writeFileSync(join(b.localHome, ".config/dcl/worker-roster.json"), JSON.stringify({
+      path, flags: { approved: "require", ready: "require", offline: "deny", limited: "ignore" },
+    }));
+    writeFileSync(path, text);
+    return path;
+  }
+
+  test("plan intersects configured workers and eligible routes before probing", () => {
+    const b = board({}, {}, { remote: ["worker-a", "worker-b", "worker-c", "worker-d"] });
+    roster(b, [
+      "# agent@worker-a worker-a approved,ready",
+      "agent@worker-b worker-b approved,ready,offline",
+      "agent@worker-c worker-c approved",
+      "agent@worker-d worker-d limited,ready,approved # active",
+      "agent@extra extra approved,ready",
+    ].join("\n"));
+    expect(runPlan(b.deps(), { host: HOST })).toBe(0);
+    expect(lines(b.out, "WORKER ").map(line => line.split(" ")[1])).toEqual(["worker-d"]);
+    for (const name of ["worker-a", "worker-b", "worker-c"]) expect(b.workers[name]!.commands()).toEqual([]);
+  });
+
+  test("excluded saved jobs retain their claims without SSH until the exact route returns", () => {
+    const b = board({ a: itemText("a") }, {}, { remote: ["worker-a"], executors: CODEX_CHECKS });
+    const worker = b.workers["worker-a"]!;
+    worker.codex({ sessionId: "session-a", hold: true });
+    const active = "agent@worker-a worker-a approved,ready";
+    const path = roster(b, active);
+    expect(runTick(b.deps(), { host: HOST, init: true })).toBe(0);
+    const calls = worker.commands();
+    const entries = readState(b.statePath)!.entries;
+    expect(entries).toHaveLength(1);
+    writeFileSync(path, "# " + active);
+    expect(runPlan(b.deps(), { host: HOST })).toBe(0);
+    expect(runTick(b.deps(), { host: HOST })).toBe(0);
+    writeFileSync(path, "agent@replacement worker-a approved,ready");
+    expect(runStatus(b.deps())).toBe(0);
+    expect(b.out.join("\n")).toContain("roster-excluded");
+    expect(worker.commands()).toEqual(calls);
+    expect(readState(b.statePath)!.entries).toEqual(entries);
+    expect(b.item("a").execution?.host).toBe("worker-a");
+    writeFileSync(path, active);
+    expect(runStatus(b.deps())).toBe(0);
+    expect(worker.commands().length).toBeGreaterThan(calls.length);
+  });
+
+  test("a roster withdrawal between probes stops the next command", () => {
+    const b = board({}, {}, { remote: ["worker-a", "worker-b"] });
+    const path = roster(b, "agent@worker-a worker-a approved,ready\nagent@worker-b worker-b approved,ready");
+    const inner = b.deps().remote!;
+    const remote: Remote = {
+      run(route, words, options) {
+        writeFileSync(path, "# offline");
+        return inner.run(route, words, options);
+      },
+    };
+    expect(runPlan(b.deps({ remote }), { host: HOST })).toBe(2);
+    expect(b.workers["worker-a"]!.commands()).toHaveLength(1);
+    expect(b.workers["worker-b"]!.commands()).toEqual([]);
+  });
+
+  test("the controller must qualify too and a broken policy never disables checks", () => {
+    const b = board({});
+    const path = roster(b, "local " + HOST + " approved");
+    expect(runPlan(b.deps(), { host: HOST })).toBe(0);
+    expect(lines(b.out, "WORKER ")).toEqual([]);
+    writeFileSync(path, "local " + HOST + " approved,ready");
+    expect(runPlan(b.deps(), { host: HOST })).toBe(0);
+    expect(lines(b.out, "WORKER ")).toHaveLength(1);
+    const policy = join(b.localHome, ".config/dcl/worker-roster.json");
+    writeFileSync(policy, '{"path":"/invalid","flags":{"ready":"allow"}}');
+    expect(runStatus(b.deps())).toBe(2);
+    rmSync(policy);
+    symlinkSync(join(b.localHome, "missing"), policy);
+    expect(runStatus(b.deps())).toBe(2);
+  });
+
+  test("a board requiring a roster never falls back when the policy is missing", () => {
+    const b = board({}, { requireWorkerRoster: true }, { remote: ["worker-a"] });
+    expect(runPlan(b.deps(), { host: HOST })).toBe(2);
+    expect(runStatus(b.deps())).toBe(2);
+    expect(runTick(b.deps(), { host: HOST, init: true })).toBe(2);
+    expect(b.workers["worker-a"]!.commands()).toEqual([]);
+    expect(runWatch(b.deps(), { host: HOST })).toBe(0);
+    roster(b, "agent@worker-a worker-a approved,ready");
+    expect(runPlan(b.deps(), { host: HOST })).toBe(0);
+    expect(b.workers["worker-a"]!.commands()).toHaveLength(2);
+  });
+
+  test("pipeline-only watches do not depend on the worker roster", () => {
+    const b = board({});
+    rmSync(roster(b, ""));
+    expect(runWatch(b.deps(), { host: HOST })).toBe(0);
+  });
+
+  test("missing or malformed roster refuses the whole run before contact", () => {
+    const b = board({}, {}, { remote: ["worker-a"] });
+    const active = "agent@worker-a worker-a approved,ready";
+    const path = roster(b, active);
+    for (const bad of [active, "invalid row data extra", "agent@other other typo", "agent@other worker-a ready"]) {
+      writeFileSync(path, active + "\n" + bad);
+      expect(runPlan(b.deps(), { host: HOST })).toBe(2);
+    }
+    writeFileSync(path, "  \n");
+    expect(runPlan(b.deps(), { host: HOST })).toBe(2);
+    rmSync(path);
+    expect(runTick(b.deps(), { host: HOST, init: true })).toBe(2);
+    expect(b.out.join("\n")).toContain("ERROR=worker roster");
+    expect(b.workers["worker-a"]!.commands()).toEqual([]);
+  });
+});
