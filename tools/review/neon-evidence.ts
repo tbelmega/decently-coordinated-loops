@@ -2,140 +2,76 @@ import {spawnSync} from "node:child_process";
 import {realpathSync} from "node:fs";
 import {createHash} from "node:crypto";
 import type {ReviewContextDocument} from "./review-prompt.ts";
-import {posix, relative, resolve} from "node:path";
+import {isUtf8} from "node:buffer";
+import {relative, resolve} from "node:path";
 import type {ReviewManifest} from "./review-manifest.ts";
 
 export type PreparedEvidence =
   | {readonly kind: "draft"; readonly paths: readonly string[]}
-  | {readonly kind: "code"; readonly paths: readonly string[]; readonly text: string};
+  | {
+      readonly kind: "code";
+      readonly paths: readonly string[];
+      readonly text: string;
+      readonly files: readonly IndexedFile[];
+    };
 
 const limit = 2 ** 21;
 const decode = new TextDecoder("utf-8", {fatal: true, ignoreBOM: true});
 
-// Preserve line positions. Literal delimiters must not affect scope. A
-// template interpolation re-enters code and can contain its own templates.
-function maskLiterals(text: string, path: string): string {
-  const token =
-    /\/\/[^\n]*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|(?<=(?:^|[=(:,;!?&|{}[>]|\breturn|\bthrow|\bcase)\s*)\/(?![*/])(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\[\n])+\/[a-z]*|[`{}]/gm;
-  const template = /\\[\s\S]|`|\$\{/g;
-  const braces: number[] = [];
-  let inTemplate = false;
-  let offset = 0;
-  const parts: string[] = [];
-  const blank = (value: string) => value.replace(/[^\n]/g, " ");
-  for (;;) {
-    const pattern = inTemplate ? template : token;
-    pattern.lastIndex = offset;
-    const match = pattern.exec(text);
-    if (!match) break;
-    const value = match[0];
-    const gap = text.slice(offset, match.index);
-    parts.push(inTemplate ? blank(gap) : gap);
-    offset = pattern.lastIndex;
-    if (value === "`") inTemplate = !inTemplate;
-    else if (inTemplate && value === "${") {
-      braces.push(0);
-      inTemplate = false;
-    } else if (!inTemplate && (value === "{" || value === "}")) {
-      if (braces.length && value === "}" && braces.at(-1) === 0) {
-        braces.pop();
-        inTemplate = true;
-      } else {
-        if (braces.length) braces[braces.length - 1] += value === "{" ? 1 : -1;
-        parts.push(value);
-        continue;
-      }
-    }
-    parts.push(blank(value));
-  }
-  if (inTemplate || braces.length) throw new Error("Antigravity ambiguous template nesting: " + path);
-  return parts.join("") + text.slice(offset);
+export interface IndexedFile {
+  readonly path: string;
+  readonly revisions: readonly string[];
+  readonly location: string;
+  readonly content: string;
 }
 
-/**
- * Evidence invariants: include complete changed sources and diffs, bind every
- * included path to all requested revisions, charge identical content once per
- * path, and reject overflow without trimming. Reference searches start at
- * touched declarations (including edits inside their bodies) and specific
- * code paths. Document contents stay in evidence without seeding searches.
- * Calls and unchanged declarations do not define the search surface. A
- * signature continuation, template body or regex cannot terminate its declaration.
- * Reject ambiguous script nesting before a partial search can be submitted.
- * This is a lexical index, so a reviewer needing more must report incomplete.
- */
-function changedSymbols(
-  path: string,
-  text: string,
-  patch: string | undefined,
-  before: boolean,
-  members: Set<string>,
-): Set<string> {
-  const symbols = new Set<string>();
-  const spans: {start: number; end: number}[] = [];
-  if (patch === undefined) spans.push({start: 1, end: Infinity});
-  else
-    for (const hunk of patch.matchAll(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/gm)) {
-      const start = Number(hunk[before ? 1 : 3]);
-      spans.push({start, end: start + Number(hunk[before ? 2 : 4] ?? 1)});
-    }
-  // A module-local binding cannot be imported by spelling its name elsewhere.
-  // Keep explicit re-exports and search the module path for default/aliased imports.
-  // Keep source line numbers and columns. A brace or apparent declaration
-  // in a string, template or comment must not close the current owner.
-  const script = /\.[cm]?[jt]sx?$/.test(path);
-  const code = script ? maskLiterals(text, path) : text;
-  const moduleScope = script && /^(?:import|export)\b/m.test(code);
-  const namedExports = new Set(
-    Array.from(code.matchAll(/^export\s+(?:type\s+)?\{([^}]*)\}/gm)).flatMap((match) =>
-      match[1].split(",").map((binding) => binding.trim().split(/\s+/)[0]),
-    ),
-  );
-  let span = 0;
-  const delimiters: string[] = [];
-  function ambiguous(): never {
-    throw new Error("Antigravity ambiguous source nesting: " + path);
-  }
-  const enclosing: {name: string; level: number; member: boolean}[] = [];
-  for (const [index, line] of code.split("\n").entries()) {
-    const number = index + 1;
-    while (spans[span]?.end <= number) span++;
-    if (script && delimiters.length && /^export\b/.test(line)) ambiguous();
-    const indent = line.search(/\S/);
-    // Nesting covers multiline signatures (including parameter objects)
-    // and template-only edits. Keep indentation for non-script languages.
-    const level = script ? delimiters.length : indent;
-    if (indent >= 0 && (!script || /^(?:export|import)\b/.test(line))) {
-      while (enclosing.length && enclosing.at(-1)!.level >= level) enclosing.pop();
-    }
-    const declaration = line
-      .trimStart()
-      .replace(/^(?:(?:export|default|declare|public|protected|private|static|async|abstract|pub)\s+)+/, "");
-    const binding = /^(?:function\*?|class|def|func|fn|interface|type|enum|struct|const|let|var)\s+([\w$]+)/.exec(
-      declaration,
-    )?.[1];
-    const method = /^([\w$]+)\s*\([^();]*\)\s*(?::[^{}]+)?\s*\{/.exec(declaration)?.[1];
-    const name = binding ?? method;
-    if (name && !["if", "for", "while", "switch", "catch", "return"].includes(name)) {
-      while (enclosing.length && enclosing.at(-1)!.level >= level) enclosing.pop();
-      const visible =
-        method || (level === 0 && (!moduleScope || /^export\b/.test(line) || namedExports.has(name)));
-      if (visible) enclosing.push({name, level, member: !!method});
-    }
-    if (spans[span] && number >= spans[span].start)
-      for (const owner of enclosing) (owner.member ? members : symbols).add(owner.name);
-    if (script) {
-      for (const delimiter of line.match(/[{}()[\]]/g) ?? []) {
-        const open = "({[".indexOf(delimiter);
-        if (open >= 0) delimiters.push(")}]"[open]);
-        else if (delimiters.pop() !== delimiter) ambiguous();
+// Paths from the repository are labels only. Flat, generated names prevent
+// checkout metadata, instructions and plugins from becoming active files.
+function indexTrees(cwd: string, trees: Map<string, Map<string, string>>) {
+  const entries = new Map<string, {id: string; path: string; revisions: string[]}>();
+  for (const [revision, tree] of trees)
+    for (const [path, id] of tree) {
+      if (
+        /[\\\x00-\x1f\x7f]/.test(path) ||
+        path.split("/").some((part) => !part || [".", "..", ".git"].includes(part.toLowerCase()))
+      ) {
+        throw new Error("Antigravity ambiguous indexed path");
       }
-      if (/[};]\s*$/.test(line)) {
-        while (enclosing.length && enclosing.at(-1)!.level >= delimiters.length) enclosing.pop();
-      }
+      const key = id + ":" + path;
+      const entry = entries.get(key) ?? {id, path, revisions: []};
+      entry.revisions.push(revision);
+      entries.set(key, entry);
+      // Each file consumes three of bubblewrap's 9000 arguments. Reserve space for CLI flags.
+      if (entries.size > 2048) throw new Error("Antigravity index exceeds 2048 entries");
     }
+  const files: IndexedFile[] = [];
+  const unavailable: {path: string; revisions: string[]}[] = [];
+  if (!entries.size) return {files, unavailable};
+  const result = spawnSync("git", ["--no-replace-objects", "cat-file", "--batch"], {
+    cwd,
+    input: [...entries.values()].map((entry) => entry.id + "\n").join(""),
+    timeout: 30000,
+    maxBuffer: 128 * 1024 * 1024,
+  });
+  if (result.error || result.status !== 0) throw new Error("Antigravity unreadable or oversized snapshot");
+  const data = result.stdout;
+  let offset = 0;
+  for (const {id, path, revisions} of entries.values()) {
+    const end = data.indexOf(10, offset);
+    const [hash, type, size] = data.toString("ascii", offset, end).split(" ");
+    offset = end + 1;
+    const bytes = data.subarray(offset, offset + Number(size));
+    offset += bytes.length;
+    if (end < 0 || hash !== id || type !== "blob" || bytes.length !== Number(size) || data[offset++] !== 10)
+      throw new Error("Antigravity missing or truncated snapshot");
+    if (bytes.includes(0) || !isUtf8(bytes)) {
+      unavailable.push({path, revisions});
+      continue;
+    }
+    files.push({path, revisions, location: "/work/files/" + files.length + ".txt", content: decode.decode(bytes)});
   }
-  if (delimiters.length) ambiguous();
-  return symbols;
+  if (offset !== data.length) throw new Error("Antigravity ambiguous snapshot");
+  return {files, unavailable};
 }
 
 export function codeEvidence(
@@ -154,7 +90,7 @@ export function codeEvidence(
       timeout: 30000,
       maxBuffer: 32 * limit,
     });
-    if (result.error || (result.status !== 0 && !(args[0] === "grep" && result.status === 1))) {
+    if (result.error || result.status !== 0) {
       throw new Error("Antigravity cannot read bounded Git evidence");
     }
     return decode.decode(result.stdout);
@@ -177,8 +113,7 @@ export function codeEvidence(
     trees.set(revision, tree);
   }
   const sources = new Map<string, {revisions: string[]; path: string; text: string}>();
-  const terms = new Set<string>();
-  const members = new Set<string>();
+  const {files, unavailable} = indexTrees(cwd, trees);
   let bytes = 0;
   function count(text: string) {
     bytes += Buffer.byteLength(text);
@@ -233,33 +168,8 @@ export function codeEvidence(
       const before = status === "A" ? null : path;
       const after = status === "D" ? null : status.startsWith("R") ? fields[i++] : path;
       files.push({status, before, after});
-      const oldId = before && trees.get(base)!.get(before);
-      const newId = after && trees.get(head)!.get(after);
-      const patch = oldId && newId ? git([...args, "-U0", oldId, newId]) : undefined;
-      for (const [revision, name] of [
-        [base, before],
-        [head, after],
-      ] as const) {
-        if (!name) continue;
-        const text = include(revision, name);
-        const {name: stem, ext} = posix.parse(name);
-        if ([".md", ".mdx", ".txt", ".rst"].includes(ext.toLowerCase())) continue;
-        terms.add(name);
-        if (stem !== "index" && ext) terms.add("/" + stem);
-        for (const symbol of changedSymbols(name, text, patch, revision === base, members)) terms.add(symbol);
-        for (const match of text.matchAll(
-          /(?:\bfrom\s*|\b(?:require|import)\s*\(?\s*)["'](\.\.?\/[^"'\n]+)["']/g,
-        )) {
-          const target = posix.join(posix.dirname(name), match[1]);
-          const candidates = ["", ".ts", ".tsx", ".js", ".jsx", ".json", "/index.ts", "/index.js"].map(
-            (ext) => target + ext,
-          );
-          if (target.endsWith(".js")) candidates.push(target.slice(0, -3) + ".ts");
-          const found = candidates.filter((file) => trees.get(revision)!.has(file));
-          if (found.length !== 1) throw new Error("Antigravity missing or ambiguous relative dependency");
-          include(revision, found[0]);
-        }
-      }
+      if (before) include(base, before);
+      if (after) include(head, after);
     }
     return {range, files, diff};
   });
@@ -281,31 +191,14 @@ export function codeEvidence(
     for (const ref of available) include(ref, path);
     return {revision, path, absentAtHead: !trees.get(manifest.headSha)!.has(path)};
   });
-  const search = [...terms].filter(Boolean).sort();
-  // A method called run is referenced as an access, not by every use of
-  // the English word. Search literal member syntax without word boundaries.
-  const accesses = [...members].sort().flatMap((name) => ["." + name, '["' + name + '"]', "['" + name + "']"]);
-  const matches = revisions.map((revision) => {
-    function find(patterns: string[], flags: string[]) {
-      if (!patterns.length) return [];
-      return git(
-        ["grep", "--no-textconv", "-Ilz", ...flags, "-F", "-f", "-", revision, "--"],
-        patterns.join("\n") + "\n",
-      )
-        .split("\0")
-        .filter(Boolean)
-        .map((value) => value.slice(revision.length + 1));
-    }
-    const paths = [...new Set([...find(search, ["-w"]), ...find(accesses, [])])].sort();
-    for (const path of paths) include(revision, path);
-    return {revision, paths};
-  });
   const paths = [...new Set([...contextPaths, ...[...sources.values()].map((source) => source.path)])];
   const text = JSON.stringify({
     changes,
     historical,
-    search: {scope: "tracked text, whole words", terms: search, literalMemberAccesses: accesses, matches},
+    index: files.map(({path, location, revisions}) => ({path, location, revisions})),
+    unavailable,
     sources: [...sources.values()],
   });
-  return {kind: "code", paths, text};
+  if (Buffer.byteLength(text) > limit) throw new Error("Antigravity index and evidence exceed input limit");
+  return {kind: "code", paths, text, files};
 }

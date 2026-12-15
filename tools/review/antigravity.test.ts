@@ -25,7 +25,7 @@ test("exact Neon model supplies the only effort control", () => {
   expect(() => plan("neon")).toThrow(/model/);
 });
 
-test("bound evidence finds the unchanged caller, refuses missing inputs and ignores dirty files", () => {
+test("indexed evidence binds unchanged callers to read-only committed bytes and rejects unverified reads", async () => {
   const cwd = mkdtempSync(join(tmpdir(), "evidence-"));
   const git = (...args: string[]) => execFileSync("git", args, {cwd, encoding: "utf8"}).trim();
   git("init", "-q");
@@ -97,19 +97,43 @@ test("bound evidence finds the unchanged caller, refuses missing inputs and igno
   });
   const prepare = () => codeEvidence(cwd, [range], manifest, []);
   const evidence = prepare();
-  expect(JSON.parse(evidence.text).search.terms).toContain("computeTotal");
-  expect(JSON.parse(evidence.text).search.terms).toContain("fromOptions");
-  expect(JSON.parse(evidence.text).search.terms).toContain("message");
-  expect(JSON.parse(evidence.text).search.terms).not.toContain("skills/example/SKILL.md");
-  expect(evidence.text).toContain("caller");
+  expect(JSON.parse(evidence.text)).not.toHaveProperty("search");
+  expect(evidence.text).toContain("computeTotal");
+  expect(evidence.text).toContain("fromOptions");
+  expect(evidence.text).toContain("message");
+  expect(evidence.text).not.toContain("worker.run(42)");
+  expect(evidence.text).not.toContain("// caller");
   expect(evidence.paths).not.toContain("noise.ts");
-  expect(evidence.text).toContain("worker.run(42)");
-  expect(JSON.parse(evidence.text).sources).toContainEqual({
-    path: "other.ts",
-    revisions: [baseSha, headSha],
-    text: "computeTotal(); // caller\n",
+  const file = evidence.files.find((entry) => entry.path === "other.ts")!;
+  expect(file.revisions).toEqual([baseSha, headSha]);
+  expect(file.content).toBe("computeTotal(); // caller\n");
+  expect(evidence.files.find((entry) => entry.path === "worker.ts")?.content).toBe("worker.run(42)");
+  expect(evidence.files.some((entry) => entry.path === "link" || entry.path === "CLAUDE.md")).toBe(false);
+  expect(evidence.paths).not.toContain("other.ts");
+  // Change the host checkout again between preparation and launch.
+  unlinkSync(join(cwd, "other.ts"));
+  symlinkSync("AGENTS.md", join(cwd, "other.ts"));
+  const request = {cwd, model: neon, ranges: [range], evidence, prompt: "PRIVATE"};
+  const success = await runNeon(fakeAgy("read"), request, {});
+  expect(success.review).toMatchObject({coverage: {callsites: ["other.ts"]}});
+  expect((await runNeon(fakeAgy("line"), request, {})).review).toMatchObject({
+    coverage: {callsites: ["other.ts:1"]},
   });
-  expect(evidence.text.match(/computeTotal\(\); \/\/ caller/g)).toHaveLength(1);
+  for (const mode of [
+    "unread",
+    "missing-hook",
+    "missing-result",
+    "wrong-path",
+    "alias",
+    "escape",
+    "arguments",
+    "write",
+    "network",
+    "duplicate-read",
+    "partial-read",
+  ]) {
+    await expect(runNeon(fakeAgy(mode), request, {})).rejects.toThrow(/Antigravity/);
+  }
   expect(evidence.text).toContain("bound rules");
   expect(evidence.text).not.toContain("DIRTY");
   expect(evidence.paths).not.toContain("link");
@@ -123,7 +147,7 @@ test("bound evidence finds the unchanged caller, refuses missing inputs and igno
   expect(() => codeEvidence(cwd, [range], manifest, ["missing.ts"])).toThrow(/missing/);
   manifest.instructionFiles.push("CLAUDE.md");
   expect(prepare).toThrow(/missing/);
-});
+}, 30000);
 
 test("isolated Neon stream fails closed, redacts diagnostics and removes scratch homes", async () => {
   const cwd = mkdtempSync(join(tmpdir(), "private-"));
@@ -198,4 +222,28 @@ test("review text cannot misclassify protocol errors or incomplete evidence", as
     );
     await expect(result).rejects.toThrow(mode === "incomplete" ? /incomplete evidence/ : /protocol/);
   }
+});
+
+test("oversized indexes fail before launch without silently dropping paths", () => {
+  const cwd = mkdtempSync(join(tmpdir(), "index-size-"));
+  const git = (args: string[], input?: string) => execFileSync("git", args, {cwd, encoding: "utf8", input}).trim();
+  git(["init", "-q"]);
+  const blob = git(["hash-object", "-w", "--stdin"], "duplicate\n");
+  const tree = (size: number) =>
+    git(
+      ["mktree"],
+      Array.from({length: size}, (_, index) => "100644 blob " + blob + "\tentry-" + index + "\n").join(""),
+    );
+  const baseSha = tree(0),
+    headSha = tree(2049);
+  const manifest = buildReviewManifest({
+    baseSha,
+    headSha,
+    diffText: "",
+    metadataPaths: [],
+    instructionFiles: [],
+    contextReferences: [],
+    patchIds: [],
+  });
+  expect(() => codeEvidence(cwd, [baseSha + ".." + headSha], manifest, [])).toThrow(/index exceeds/);
 });

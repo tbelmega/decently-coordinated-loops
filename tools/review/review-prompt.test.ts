@@ -295,13 +295,15 @@ describe("rejection refutation (C4)", () => {
   });
 });
 
-test("evidence-only personas use supplied metadata and report gaps without exploration", () => {
+test("indexed personas use supplied metadata and report gaps after bounded reads", () => {
   const text = reviewPrompt({
     pass: "integration", manifest, contextDocuments: [], priorNotes: [], obligations: [],
     classifyObligations: false, evidenceOnly: true,
   });
   expect(text).not.toMatch(/Inspect the base|Inspect them only|fetch|base checkout/);
   expect(text).toContain("supplied evidence");
+  expect(text).toContain("read_file");
+  expect(text).not.toContain("Use structured completion only");
   expect(text).toContain("complete=false");
   expect(text).toContain("docs/release-state.md");
 });

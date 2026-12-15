@@ -195,7 +195,7 @@ export function reviewPrompt(input: ReviewPromptInput): string {
         ]
       : []),
     input.evidenceOnly
-      ? "Use structured completion only. Ignore .reviews because it is review evidence."
+      ? "For additional context use read_file only on exact indexed locations. Cite original repository paths, never mount locations. Finish with structured completion. Ignore .reviews because it is review evidence."
       : "Do not edit files, commit, push, fetch, or use the network. Ignore .reviews because it is review evidence.",
     "Return only the requested structured result. An empty findings array means this pass found no actionable finding.",
   ].join("\n\n");

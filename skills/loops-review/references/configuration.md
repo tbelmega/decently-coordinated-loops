@@ -14,10 +14,16 @@ and `xhigh`. Omit `--effort` or match the suffix. Use an absolute `AGY_BIN` to
 override the CLI on PATH. This needs no T3 provider, setup or automatic fallback.
 
 Each pass runs a synthetic denied completion before sending any review content.
-The reviewer sees frozen snapshots only. Code passes include complete Git changes,
-instructions, tracked references and relative dependencies. These searches cannot
-prove the absence of dynamic callers. Missing context, incomplete exploration,
-tool use or an encoded request over 2 MiB fails the attempt. Each review invocation
+Drafts are tool-free. Code review requires Linux, working user namespaces,
+`/usr/bin/bwrap` and enough open file descriptors for the snapshot. Each persona
+gets the frozen changes, instructions and an index of committed text files.
+It can read exact indexed locations on a private read-only mount. The checkout
+and real home stay outside that mount. The trusted CLI retains provider network
+access and can use the session bus for login. Model tools cannot use either.
+The index allows up to 2048 path and blob pairs and 128 MiB of Git batch output.
+The encoded request and cumulative reads each have a 2 MiB limit. Unsupported
+required files, incomplete exploration, unverified reads and disallowed tool
+calls fail the attempt. Each review invocation
 has five minutes, with separate limits of 30 seconds for model discovery and
 60 seconds for the denial probe. Check login, model availability and CLI hook
 support before retrying. No failed attempt consumes a completed round.
