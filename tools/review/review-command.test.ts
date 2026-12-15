@@ -4363,6 +4363,36 @@ describe("subscription exhaustion", () => {
     const ledger = () => readItemLedger(repository, "quota");
     return {repository, data, fake, run, ledger, config};
   }
+  test("Neon labels a missing historical commit without losing the current review", () => {
+    const {run, ledger, repository} = setup();
+    expect(run({LIMIT_PASS: "none", FAKE_FINDINGS_JSON: JSON.stringify([fakeFinding()])}).status).toBe(0);
+    const id = ledger().rounds[0].findings[0].id;
+    expect(runDisposition(repository, "quota", id, "rejected", "The OS releases this lock").status).toBe(0);
+    const prior = ledger();
+    prior.rounds[0].headSha = "f".repeat(40);
+    const paths = reviewEvidencePaths(repository, git(repository, ["branch", "--show-current"]), "quota");
+    writeFileSync(paths.jsonPath, JSON.stringify(prior));
+    const result = run({AGY_BIN: fakeAgy("history-gap")}, pin);
+    expect(result.stderr).toBe("");
+    expect(result.status).toBe(0);
+    expect(ledger().rounds).toHaveLength(2);
+  });
+  test("Neon still requires evidence for a reopened obligation with a numbered decision", () => {
+    const {run, ledger, repository} = setup();
+    const findings = JSON.stringify([fakeFinding({file: "absent.txt"})]);
+    expect(run({LIMIT_PASS: "none", FAKE_FINDINGS_JSON: findings}).status).toBe(0);
+    const id = ledger().rounds[0].findings[0].id;
+    expect(runDisposition(repository, "quota", id, "accepted-as-limitation", "Document lock loss", [
+      "--doc", "change.txt",
+    ]).status).toBe(0);
+    expect(runDisposition(repository, "quota", id, "accepted", "Repair the lock", ["--owner"]).status).toBe(0);
+    writeFileSync(join(repository, "change.txt"), "recover the lock\n");
+    git(repository, ["commit", "-qam", "Recover lock"]);
+    const result = run({AGY_BIN: fakeAgy()}, pin);
+    expect(result.stderr).toContain("missing prior finding evidence: absent.txt");
+    expect(result.status).toBe(1);
+    expect(ledger().rounds).toHaveLength(1);
+  });
   test("Neon replaces all passes after a partial failure and confirms a fix after a failed Claude attempt", () => {
     for (const confirmation of [false, true]) {
       const {run, ledger, repository, fake} = setup();

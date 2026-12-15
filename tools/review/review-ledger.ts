@@ -1327,7 +1327,7 @@ const obligationBearingKinds: readonly DispositionKind[] = ["accepted", "accepte
  * decision keeps the bare finding id (every legacy ledger recorded results that way);
  * a superseding decision gets `#<decision-number>`, so no result recorded against a
  * retired decision can satisfy the live obligation (enforcement contract rule 4). */
-function currentObligationId(finding: LedgerFinding): string {
+export function currentObligationId(finding: LedgerFinding): string {
   const priorBearing = (finding.history ?? []).filter((decision) =>
     obligationBearingKinds.includes(decision.kind),
   ).length;

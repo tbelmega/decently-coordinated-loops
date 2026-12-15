@@ -78,6 +78,10 @@ if (hook("finish")==="deny") {
   process.exit(0);
 }
 if (mode==="quota") {console.error("quota exceeded PRIVATE");process.exit(1)}
+if(mode==="history-gap") {
+  const history=JSON.parse(content.split("SNAPSHOT_INDEX=")[1].split("\\n")[0]).historical;
+  if(!history.some(h=>h.revision==="f".repeat(40) && h.path==="change.txt" && h.unavailable===true)) process.exit(27);
+}
 const audit = content.match(/^AUDIT_INPUT=(.*)$/m);
 const draft = content.split("DRAFT_REVIEW_INPUT\\n")[1];
 const input = audit ? JSON.parse(audit[1]) : draft ? JSON.parse(draft) : {};

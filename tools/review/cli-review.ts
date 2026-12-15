@@ -48,6 +48,7 @@ import {
   activeReviewEpoch,
   carryForwardDispositions,
   createReviewLedger,
+  currentObligationId,
   effectiveMaxRounds,
   liveRounds,
   openObligations,
@@ -1565,8 +1566,11 @@ async function startReview(options: StartOptions): Promise<void> {
               repository, ranges, passManifest,
               obligations.flatMap(obligation => obligation.doc ? [obligation.doc] : []),
               context.documents, options.dataRepo,
-              ledger.rounds.flatMap(round => round.findings.flatMap(finding =>
-                finding.file ? [{revision: round.headSha, path: finding.file}] : [])),
+              ledger.rounds.flatMap(round => round.findings.flatMap(finding => {
+                const required = obligations.some(obligation => obligation.findingId === currentObligationId(finding));
+                if (!finding.file || (!required && !liveRounds(ledger).includes(round))) return [];
+                return [{revision: round.headSha, path: finding.file, required}];
+              })),
             ) : undefined;
         const invocation = await invokePass(planned, {prompt, cwd: repository, ranges, evidence}, model => {
           if (!options.dataRepo || shadowPlanned.includes(planned)) return undefined;

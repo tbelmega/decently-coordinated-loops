@@ -81,7 +81,7 @@ export function codeEvidence(
   required: string[],
   documents: ReviewContextDocument[] = [],
   dataRepo?: string,
-  priorFindings: {revision: string; path: string}[] = [],
+  priorFindings: {revision: string; path: string; required?: boolean}[] = [],
 ): Extract<PreparedEvidence, {kind: "code"}> {
   function git(args: string[], input?: string): string {
     const result = spawnSync("git", ["--no-replace-objects", ...args], {
@@ -103,12 +103,24 @@ export function codeEvidence(
   }
   const revisions = [...new Set(ranges.flatMap((range) => range.split("..")))];
   const trees = new Map<string, Map<string, string>>();
-  for (const revision of new Set([...revisions, ...priorFindings.map((finding) => finding.revision)])) {
+  // Only range endpoints require full trees. Old review heads can disappear
+  // after a rebase or garbage collection. Distinguish a missing object from
+  // a failed Git command, and never index unrelated files from old snapshots.
+  const history = new Map<string, Set<string>>();
+  for (const {revision, path} of priorFindings) {
     if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(revision)) throw new Error("Antigravity invalid prior revision");
+    if (revisions.includes(revision)) continue;
+    const paths = history.get(revision) ?? new Set<string>();
+    paths.add(path);
+    history.set(revision, paths);
+  }
+  for (const revision of [...revisions, ...history.keys()]) {
+    const selected = history.get(revision);
+    if (selected && git(["cat-file", "--batch-check"], revision + "\n") === revision + " missing\n") continue;
     const tree = new Map<string, string>();
     for (const row of git(["ls-tree", "-rz", revision]).split("\0").filter(Boolean)) {
       const match = row.match(/^100(?:644|755) blob ([a-f0-9]+)\t([\s\S]+)$/);
-      if (match) tree.set(match[2], match[1]);
+      if (match && (!selected || selected.has(match[2]))) tree.set(match[2], match[1]);
     }
     trees.set(revision, tree);
   }
@@ -185,11 +197,17 @@ export function codeEvidence(
   }
   // A prior finding can refer to a file introduced and then removed before
   // the current range ends. Keep the original blob with an explicit label.
-  const historical = priorFindings.map(({revision, path}) => {
-    const available = [...new Set([revision, ...revisions])].filter((ref) => trees.get(ref)!.has(path));
-    if (!available.length) throw new Error("Antigravity missing prior finding evidence: " + path);
+  const historical = priorFindings.map(({revision, path, required}) => {
+    const available = [...new Set([revision, ...revisions])].filter((ref) => trees.get(ref)?.has(path));
+    if (required && !available.length && !contextPaths.includes(path))
+      throw new Error("Antigravity missing prior finding evidence: " + path);
     for (const ref of available) include(ref, path);
-    return {revision, path, absentAtHead: !trees.get(manifest.headSha)!.has(path)};
+    return {
+      revision,
+      path,
+      absentAtHead: !trees.get(manifest.headSha)!.has(path),
+      ...(!available.includes(revision) ? {unavailable: true} : {}),
+    };
   });
   const paths = [...new Set([...contextPaths, ...[...sources.values()].map((source) => source.path)])];
   const text = JSON.stringify({

@@ -144,6 +144,21 @@ test("indexed evidence binds unchanged callers to read-only committed bytes and 
   expect(JSON.parse(historical.text).historical).toEqual([
     {revision: priorHead, path: "gone.ts", absentAtHead: true},
   ]);
+  for (const gap of [
+    {revision: priorHead, path: "external-plan.md"},
+    {revision: "f".repeat(40), path: "gone.ts"},
+  ]) {
+    const partial = codeEvidence(cwd, [range], manifest, [], [], undefined, [gap]);
+    expect(JSON.parse(partial.text).historical).toEqual([{...gap, absentAtHead: true, unavailable: true}]);
+    expect(partial.paths).not.toContain(gap.path);
+    expect(() => codeEvidence(cwd, [range], manifest, [], [], undefined, [{...gap, required: true}])).toThrow(
+      /missing prior finding evidence/,
+    );
+  }
+  const lost = {revision: "f".repeat(40), path: "index.ts"};
+  const current = codeEvidence(cwd, [range], manifest, [], [], undefined, [lost]);
+  expect(JSON.parse(current.text).historical).toEqual([{...lost, absentAtHead: false, unavailable: true}]);
+  expect(current.paths).toContain("index.ts");
   expect(() => codeEvidence(cwd, [range], manifest, ["missing.ts"])).toThrow(/missing/);
   manifest.instructionFiles.push("CLAUDE.md");
   expect(prepare).toThrow(/missing/);
