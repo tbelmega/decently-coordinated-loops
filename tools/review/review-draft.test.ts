@@ -596,3 +596,14 @@ test("Neon draft retries pin the failed plan only for identical snapshots", () =
     expect(f.run("draft-status").stdout).not.toContain("\nREVIEW_STATUS=passed");
   }
 });
+
+test("leaving a pinned Neon draft requires a new model and clears saved effort", () => {
+  const f = fixture({reviewer:"codex",auditPasses:["diff"]});
+  expect(start(f,pin,{AGY_BIN:fakeAgy("incomplete")}).status).toBe(1);
+  const missing = start(f,["--reviewer","codex"]);
+  expect(missing.stderr).toContain("--model");
+  expect(missing.status).toBe(1);
+  expect(start(f,["--reviewer","codex","--model","replacement"]).status).toBe(0);
+  const saved = JSON.parse(readFileSync(f.recordPath,"utf8")).attempts.at(-1);
+  expect(saved.planned).toEqual([{pass:"diff",reviewer:"codex",model:"replacement"}]);
+});

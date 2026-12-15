@@ -1551,7 +1551,8 @@ async function startReview(options: StartOptions): Promise<void> {
           ...(usingPersonas ? {personaBriefs: true} : {}),
           ...(fileCoverage === "reported" ? {coverageAsReported: true} : {}),
         };
-        const prompt = reviewPrompt(promptInput);
+        const evidenceOnly = getReviewer(planned.reviewer).needsEvidence;
+        const prompt = reviewPrompt({...promptInput, evidenceOnly});
         dumpReviewPrompt(options.item, pendingEpoch, pendingLogicalRound, planned.pass, prompt);
         const passStarted = Date.now();
         const ranges = [
@@ -1559,11 +1560,14 @@ async function startReview(options: StartOptions): Promise<void> {
           ...(remediationRange ? [`${remediationRange.baseSha}..${remediationRange.headSha}`] : []),
           ...(baseDeltaRange ? [`${baseDeltaRange.baseSha}..${baseDeltaRange.headSha}`] : []),
         ];
-        const evidence = getReviewer(planned.reviewer).needsEvidence
-          ? codeEvidence(repository, ranges, passManifest, [
-              ...ledger.rounds.flatMap(round => round.findings.flatMap(finding => finding.file ? [finding.file] : [])),
-              ...obligations.flatMap(obligation => obligation.doc ? [obligation.doc] : []),
-            ], context.documents, options.dataRepo) : undefined;
+        const evidence = evidenceOnly
+          ? codeEvidence(
+              repository, ranges, passManifest,
+              obligations.flatMap(obligation => obligation.doc ? [obligation.doc] : []),
+              context.documents, options.dataRepo,
+              ledger.rounds.flatMap(round => round.findings.flatMap(finding =>
+                finding.file ? [{revision: round.headSha, path: finding.file}] : [])),
+            ) : undefined;
         const invocation = await invokePass(planned, {prompt, cwd: repository, ranges, evidence}, model => {
           if (!options.dataRepo || shadowPlanned.includes(planned)) return undefined;
           const config = loadConfig(options.dataRepo);

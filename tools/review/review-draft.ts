@@ -340,12 +340,14 @@ export async function runDraftCommand(command: string, args: string[], resolvePo
         other.round === round && other.state !== "completed" && other.planned.length > 0 &&
         other.draft?.digest === attempt.draft?.digest && other.intent?.digest === attempt.intent?.digest);
       const saved = prior?.pinned ? prior.planned : undefined;
+      const switching = saved && explicitReviewer && saved.some(pass => pass.reviewer !== explicitReviewer);
+      if (switching && !flags.get("--model")) throw new Error("Switching a pinned draft reviewer requires --model");
       if (saved && !(explicitReviewer && flags.has("--model")) &&
           JSON.stringify(saved.map(p=>p.pass).sort()) !== JSON.stringify(templates.map(p=>p.pass).sort())) {
         throw new Error("Draft retry differs from saved plan, specify --reviewer and --model");
       }
       attempt.planned = planReviewerPasses({
-        saved,
+        saved: switching ? undefined : saved,
         templates,
         ...(matched ? {alternative: matched.alternative} : {}),
         explicit: {

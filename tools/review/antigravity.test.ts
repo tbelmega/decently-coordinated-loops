@@ -1,7 +1,7 @@
 import {TEST_IDENTITIES} from "../test-identities.ts";
 import {test, expect} from "bun:test";
 import {execFileSync} from "node:child_process";
-import {existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, symlinkSync} from "node:fs";
+import {existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, symlinkSync, unlinkSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {fakeAgy, neon} from "./fake-agy.ts";
@@ -38,6 +38,10 @@ test("bound evidence finds the unchanged caller, refuses missing inputs and igno
   };
   const source = (n: number) =>
     [
+      String.raw`const pattern = /\(/;`,
+      String.raw`function slug(p) { return p.replace(/^(items)\//, ""); }`,
+      "const backtick = /[`]/;",
+      "function quote(text) { return `quote ${text.replace(/x/g, `x('`)}`; }",
       "export class Worker {",
       "  run(value) {",
       "    return value + " + n + ";",
@@ -73,6 +77,9 @@ test("bound evidence finds the unchanged caller, refuses missing inputs and igno
   writeFileSync(join(cwd, "AGENTS.md"), "bound rules");
   symlinkSync("other.ts", join(cwd, "link"));
   const baseSha = commit();
+  writeFileSync(join(cwd, "gone.ts"), "export const deletedSource = true;");
+  const priorHead = commit();
+  unlinkSync(join(cwd, "gone.ts"));
   writeFileSync(join(cwd, "index.ts"), source(2));
   writeFileSync(join(cwd, "skills/example/SKILL.md"), "Use native prompts (required).");
   const headSha = commit();
@@ -106,6 +113,13 @@ test("bound evidence finds the unchanged caller, refuses missing inputs and igno
   expect(evidence.text).toContain("bound rules");
   expect(evidence.text).not.toContain("DIRTY");
   expect(evidence.paths).not.toContain("link");
+  const historical = codeEvidence(cwd, [range], manifest, [], [], undefined, [
+    {revision: priorHead, path: "gone.ts"},
+  ]);
+  expect(historical.text).toContain("deletedSource");
+  expect(JSON.parse(historical.text).historical).toEqual([
+    {revision: priorHead, path: "gone.ts", absentAtHead: true},
+  ]);
   expect(() => codeEvidence(cwd, [range], manifest, ["missing.ts"])).toThrow(/missing/);
   manifest.instructionFiles.push("CLAUDE.md");
   expect(prepare).toThrow(/missing/);

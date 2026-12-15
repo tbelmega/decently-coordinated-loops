@@ -12,6 +12,46 @@ export type PreparedEvidence =
 const limit = 2 ** 21;
 const decode = new TextDecoder("utf-8", {fatal: true, ignoreBOM: true});
 
+// Preserve line positions. Literal delimiters must not affect scope. A
+// template interpolation re-enters code and can contain its own templates.
+function maskLiterals(text: string, path: string): string {
+  const token =
+    /\/\/[^\n]*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|(?<=(?:^|[=(:,;!?&|{}[>]|\breturn|\bthrow|\bcase)\s*)\/(?![*/])(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\[\n])+\/[a-z]*|[`{}]/gm;
+  const template = /\\[\s\S]|`|\$\{/g;
+  const braces: number[] = [];
+  let inTemplate = false;
+  let offset = 0;
+  const parts: string[] = [];
+  const blank = (value: string) => value.replace(/[^\n]/g, " ");
+  for (;;) {
+    const pattern = inTemplate ? template : token;
+    pattern.lastIndex = offset;
+    const match = pattern.exec(text);
+    if (!match) break;
+    const value = match[0];
+    const gap = text.slice(offset, match.index);
+    parts.push(inTemplate ? blank(gap) : gap);
+    offset = pattern.lastIndex;
+    if (value === "`") inTemplate = !inTemplate;
+    else if (inTemplate && value === "${") {
+      braces.push(0);
+      inTemplate = false;
+    } else if (!inTemplate && (value === "{" || value === "}")) {
+      if (braces.length && value === "}" && braces.at(-1) === 0) {
+        braces.pop();
+        inTemplate = true;
+      } else {
+        if (braces.length) braces[braces.length - 1] += value === "{" ? 1 : -1;
+        parts.push(value);
+        continue;
+      }
+    }
+    parts.push(blank(value));
+  }
+  if (inTemplate || braces.length) throw new Error("Antigravity ambiguous template nesting: " + path);
+  return parts.join("") + text.slice(offset);
+}
+
 /**
  * Evidence invariants: include complete changed sources and diffs, bind every
  * included path to all requested revisions, charge identical content once per
@@ -19,7 +59,8 @@ const decode = new TextDecoder("utf-8", {fatal: true, ignoreBOM: true});
  * touched declarations (including edits inside their bodies) and specific
  * code paths. Document contents stay in evidence without seeding searches.
  * Calls and unchanged declarations do not define the search surface. A
- * signature continuation or template body cannot terminate its declaration.
+ * signature continuation, template body or regex cannot terminate its declaration.
+ * Reject ambiguous script nesting before a partial search can be submitted.
  * This is a lexical index, so a reviewer needing more must report incomplete.
  */
 function changedSymbols(
@@ -42,12 +83,7 @@ function changedSymbols(
   // Keep source line numbers and columns. A brace or apparent declaration
   // in a string, template or comment must not close the current owner.
   const script = /\.[cm]?[jt]sx?$/.test(path);
-  const code = script
-    ? text.replace(
-        /\/\/[^\n]*|\/\*[\s\S]*?\*\/|`(?:\\[\s\S]|[^`\\])*`|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'/g,
-        (literal) => literal.replace(/[^\n]/g, " "),
-      )
-    : text;
+  const code = script ? maskLiterals(text, path) : text;
   const moduleScope = script && /^(?:import|export)\b/m.test(code);
   const namedExports = new Set(
     Array.from(code.matchAll(/^export\s+(?:type\s+)?\{([^}]*)\}/gm)).flatMap((match) =>
@@ -55,16 +91,19 @@ function changedSymbols(
     ),
   );
   let span = 0;
-  let depth = 0;
+  const delimiters: string[] = [];
+  function ambiguous(): never {
+    throw new Error("Antigravity ambiguous source nesting: " + path);
+  }
   const enclosing: {name: string; level: number; member: boolean}[] = [];
   for (const [index, line] of code.split("\n").entries()) {
     const number = index + 1;
     while (spans[span]?.end <= number) span++;
-    if (!spans[span]) break;
+    if (script && delimiters.length && /^export\b/.test(line)) ambiguous();
     const indent = line.search(/\S/);
     // Nesting covers multiline signatures (including parameter objects)
     // and template-only edits. Keep indentation for non-script languages.
-    const level = script ? depth : indent;
+    const level = script ? delimiters.length : indent;
     if (indent >= 0 && (!script || /^(?:export|import)\b/.test(line))) {
       while (enclosing.length && enclosing.at(-1)!.level >= level) enclosing.pop();
     }
@@ -82,17 +121,20 @@ function changedSymbols(
         method || (level === 0 && (!moduleScope || /^export\b/.test(line) || namedExports.has(name)));
       if (visible) enclosing.push({name, level, member: !!method});
     }
-    if (number >= spans[span].start)
+    if (spans[span] && number >= spans[span].start)
       for (const owner of enclosing) (owner.member ? members : symbols).add(owner.name);
     if (script) {
       for (const delimiter of line.match(/[{}()[\]]/g) ?? []) {
-        depth = Math.max(0, depth + ("({[".includes(delimiter) ? 1 : -1));
+        const open = "({[".indexOf(delimiter);
+        if (open >= 0) delimiters.push(")}]"[open]);
+        else if (delimiters.pop() !== delimiter) ambiguous();
       }
       if (/[};]\s*$/.test(line)) {
-        while (enclosing.length && enclosing.at(-1)!.level >= depth) enclosing.pop();
+        while (enclosing.length && enclosing.at(-1)!.level >= delimiters.length) enclosing.pop();
       }
     }
   }
+  if (delimiters.length) ambiguous();
   return symbols;
 }
 
@@ -103,6 +145,7 @@ export function codeEvidence(
   required: string[],
   documents: ReviewContextDocument[] = [],
   dataRepo?: string,
+  priorFindings: {revision: string; path: string}[] = [],
 ): Extract<PreparedEvidence, {kind: "code"}> {
   function git(args: string[], input?: string): string {
     const result = spawnSync("git", ["--no-replace-objects", ...args], {
@@ -124,7 +167,8 @@ export function codeEvidence(
   }
   const revisions = [...new Set(ranges.flatMap((range) => range.split("..")))];
   const trees = new Map<string, Map<string, string>>();
-  for (const revision of revisions) {
+  for (const revision of new Set([...revisions, ...priorFindings.map((finding) => finding.revision)])) {
+    if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(revision)) throw new Error("Antigravity invalid prior revision");
     const tree = new Map<string, string>();
     for (const row of git(["ls-tree", "-rz", revision]).split("\0").filter(Boolean)) {
       const match = row.match(/^100(?:644|755) blob ([a-f0-9]+)\t([\s\S]+)$/);
@@ -229,6 +273,14 @@ export function codeEvidence(
     if (!matches.length) throw new Error("Antigravity missing required evidence: " + path);
     for (const revision of matches) include(revision, path);
   }
+  // A prior finding can refer to a file introduced and then removed before
+  // the current range ends. Keep the original blob with an explicit label.
+  const historical = priorFindings.map(({revision, path}) => {
+    const available = [...new Set([revision, ...revisions])].filter((ref) => trees.get(ref)!.has(path));
+    if (!available.length) throw new Error("Antigravity missing prior finding evidence: " + path);
+    for (const ref of available) include(ref, path);
+    return {revision, path, absentAtHead: !trees.get(manifest.headSha)!.has(path)};
+  });
   const search = [...terms].filter(Boolean).sort();
   // A method called run is referenced as an access, not by every use of
   // the English word. Search literal member syntax without word boundaries.
@@ -251,6 +303,7 @@ export function codeEvidence(
   const paths = [...new Set([...contextPaths, ...[...sources.values()].map((source) => source.path)])];
   const text = JSON.stringify({
     changes,
+    historical,
     search: {scope: "tracked text, whole words", terms: search, literalMemberAccesses: accesses, matches},
     sources: [...sources.values()],
   });

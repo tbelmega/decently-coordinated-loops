@@ -294,3 +294,14 @@ describe("rejection refutation (C4)", () => {
     expect(value).toContain("Do not re-raise the finding unchanged");
   });
 });
+
+test("evidence-only personas use supplied metadata and report gaps without exploration", () => {
+  const text = reviewPrompt({
+    pass: "integration", manifest, contextDocuments: [], priorNotes: [], obligations: [],
+    classifyObligations: false, evidenceOnly: true,
+  });
+  expect(text).not.toMatch(/Inspect the base|Inspect them only|fetch|base checkout/);
+  expect(text).toContain("supplied evidence");
+  expect(text).toContain("complete=false");
+  expect(text).toContain("docs/release-state.md");
+});
