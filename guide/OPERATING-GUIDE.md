@@ -21,6 +21,21 @@ or files instead of building them. Before planning against code you don't unders
 it actually works rather than guessing from names. → `research`. Agree a design before
 implementing non-trivial work the user has not fully specified. → `spec`.
 
+## Publication privacy
+**Hard:** In any project intended for sharing, even while private, use synthetic people,
+projects, hosts, accounts, domains and paths. Reuse shared fixtures where available.
+Keep secrets and details that identify private projects, clients, employers, organizations
+or infrastructure out of code, comments, tests, examples, docs, screenshots, generated
+files, branch names and commit messages. References to public open-source projects are
+fine unless they reveal a private relationship. Keep real settings and sensitive design
+notes in private storage outside the published tree.
+
+Before committing, inspect the diff and proposed message for direct and indirect clues.
+Before sharing, check the exact files, artifacts, refs and history recipients will see.
+Use automated searches with private terms kept outside the project, then inspect images
+and ambiguous matches. Stop on a disclosure and report it privately. A cleanup commit
+leaves earlier versions visible. Get approval before rewriting shared history.
+
 ## Owner attention
 The user's attention is the scarcest resource. Asks and recommendations first, evidence behind;
 never make them read pages to find a question. Resolve a decision yourself when your rules allow
