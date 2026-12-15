@@ -681,7 +681,7 @@ describe("personas validation (C3)", () => {
   });
 
   test("a persona may name any bundled reviewer adapter", () => {
-    for (const reviewer of ["grok", "opencode", "kiro"]) {
+    for (const reviewer of ["grok", "opencode", "kiro", "antigravity"]) {
       load({ personas: [{ name: "diff", fromRound: 1, toRound: 1, reviewer }, base()[1]] });
     }
   });

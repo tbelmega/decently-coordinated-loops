@@ -1,3 +1,4 @@
+import {fakeAgy, neon, pin} from "./fake-agy.ts";
 import {quotaFixture, quotaRoute} from "./quota-fixture.ts";
 import { describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
@@ -570,4 +571,28 @@ test("draft rejects a pinned Contributor model before launch", () => {
     ).status,
   ).toBe(1);
   expect(existsSync(fake.log)).toBe(false);
+});
+
+test("Neon draft retries pin the failed plan only for identical snapshots", () => {
+  for (const changed of [false, true]) {
+    const f = fixture({reviewer: "codex", auditPasses: ["diff"]});
+    expect(start(f, pin, {AGY_BIN: fakeAgy("incomplete")}).status).toBe(1);
+    writeFileSync(
+      join(f.dataRepo, "loops.json"),
+      JSON.stringify({
+        projects: {[project]: {repo: f.repository}},
+        review: {reviewer: "claude", model: "other", auditPasses: ["diff"]},
+      }),
+    );
+    if (changed) writeFileSync(f.draft, "changed");
+    const result = start(f, [], {AGY_BIN: fakeAgy()});
+    expect(result.stderr).toBe("");
+    expect(result.status).toBe(0);
+    const record = JSON.parse(readFileSync(f.recordPath, "utf8"));
+    expect(record.attempts[1].passes[0]).toMatchObject(
+      changed ? {reviewer: "claude"} : {reviewer: "antigravity", model: neon, effort: "high"},
+    );
+    expect(record.attempts.map((a: {round: number}) => a.round)).toEqual([1, 1]);
+    expect(f.run("draft-status").stdout).not.toContain("\nREVIEW_STATUS=passed");
+  }
 });

@@ -33,8 +33,8 @@ const reviewJson = '{"summary":"ok","findings":[]}';
 
 describe("isReviewerId / getReviewer", () => {
   test("recognizes every adapter and rejects others", () => {
-    expect([...reviewerIds]).toEqual(["codex", "claude", "cursor", "grok", "opencode", "kiro"]);
-    for (const id of ["codex", "claude", "cursor", "grok", "opencode", "kiro"]) expect(isReviewerId(id)).toBe(true);
+    expect([...reviewerIds]).toEqual(["codex", "claude", "cursor", "grok", "opencode", "kiro", "antigravity"]);
+    for (const id of ["codex", "claude", "cursor", "grok", "opencode", "kiro", "antigravity"]) expect(isReviewerId(id)).toBe(true);
     expect(isReviewerId("gpt")).toBe(false);
     expect(isReviewerId(undefined)).toBe(false);
     for (const id of reviewerIds) expect(getReviewer(id).id).toBe(id);

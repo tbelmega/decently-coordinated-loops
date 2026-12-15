@@ -8,13 +8,15 @@
 // that differ are: how the schema is supplied (file vs inline vs prompt-embedded), where
 // the result lands (a file vs a stdout envelope vs an event stream), and how read-only is
 // enforced (OS sandbox vs plan mode vs a permission config vs a restricted agent).
+import {neonEffort, runNeon} from "./antigravity.ts";
+import type {PreparedEvidence} from "./neon-evidence.ts";
 import { spawn } from "node:child_process";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-export const reviewerIds = ["codex", "claude", "cursor", "grok", "opencode", "kiro"] as const;
+export const reviewerIds = ["codex", "claude", "cursor", "grok", "opencode", "kiro", "antigravity"] as const;
 export type ReviewerId = (typeof reviewerIds)[number];
 
 export function isReviewerId(value: unknown): value is ReviewerId {
@@ -34,6 +36,7 @@ export interface ReviewRequest {
   /** Committed ranges (`base..head`) the prompt asks about. Adapters whose reviewer
    * has no shell inline these diffs; the others let the reviewer run git itself. */
   ranges?: string[];
+  evidence?: PreparedEvidence;
 }
 
 /** Token usage a reviewer CLI reported for one invocation. Fields are recorded only
@@ -56,6 +59,9 @@ export interface Reviewer {
   /** The env var that overrides the CLI binary, and its default. */
   readonly binEnv: string;
   readonly defaultBin: string;
+  /** A tool-free adapter consumes frozen inputs and retains explicit draft pins. */
+  readonly needsEvidence?: boolean;
+  readonly resolveEffort?: (model?: string, explicit?: string) => string;
   /** Runs the reviewer and returns the raw parsed JSON (validated by the caller).
    * Async so the persona engine (C3) can run several passes concurrently. */
   invoke(request: ReviewRequest): Promise<ReviewerInvocation>;
@@ -714,7 +720,13 @@ const kiro: Reviewer = {
   },
 };
 
-const REVIEWERS: Record<ReviewerId, Reviewer> = { codex, claude, cursor, grok, opencode, kiro };
+const antigravity: Reviewer = {
+  id: "antigravity", binEnv: "AGY_BIN", defaultBin: "agy",
+  needsEvidence: true, resolveEffort: neonEffort,
+  invoke: request => runNeon(resolveBin(antigravity), request, schemaObject()),
+};
+
+const REVIEWERS: Record<ReviewerId, Reviewer> = { codex, claude, cursor, grok, opencode, kiro, antigravity };
 
 export function getReviewer(id: ReviewerId): Reviewer {
   return REVIEWERS[id];

@@ -5,6 +5,28 @@ configuration, classes, alternatives, personas, profiles, or confirmation scope.
 an ordinary review never needs this file. Configuration is validated at load and fails
 closed with a named error.
 
+## Explicit Antigravity review
+
+On Linux with a working local OS keyring login, append
+`--reviewer antigravity --model gemini-4-neon-high` to `start` or `draft-start`.
+Use the exact ID from `agy models`. Supported suffixes are `low`, `medium`, `high`
+and `xhigh`. Omit `--effort` or match the suffix. Use an absolute `AGY_BIN` to
+override the CLI on PATH. This needs no T3 provider, setup or automatic fallback.
+
+Each pass runs a synthetic denied completion before sending any review content.
+The reviewer sees frozen snapshots only. Code passes include complete Git changes,
+instructions, tracked references and relative dependencies. These searches cannot
+prove the absence of dynamic callers. Missing context, incomplete exploration,
+tool use or an encoded request over 2 MiB fails the attempt. Each review invocation
+has five minutes, with separate limits of 30 seconds for model discovery and
+60 seconds for the denial probe. Check login, model availability and CLI hook
+support before retrying. No failed attempt consumes a completed round.
+
+A code retry keeps the saved pass selections. A failed explicit draft pin survives
+only for the same round and identical draft and intent. Supply a new reviewer and
+model to switch the entire attempt. For fresh rounds omit the override to return
+to configured routing. Draft status remains advisory.
+
 ## Schema
 
 Set `loops.json → review` in the data repo:
@@ -32,9 +54,9 @@ Set `loops.json → review` in the data repo:
 
 | Key | Meaning and default |
 | --- | --- |
-| `reviewer` | Installed `codex`, `claude`, `cursor`, `grok`, `opencode`, or `kiro` CLI. `bun run setup` detects installed CLIs and offers configuration. |
-| `model` | Optional; defaults to the reviewer CLI's model. |
-| `effort` | Optional; forwarded by every reviewer but Cursor (OpenCode receives it as `--variant`). Cursor does not support effort in alternative-selected tuples. |
+| `reviewer` | Installed `codex`, `claude`, `cursor`, `grok`, `opencode`, `kiro`, or `antigravity` CLI. `bun run setup` detects installed CLIs and offers configuration. |
+| `model` | Required for Antigravity. Other adapters default to the CLI model. |
+| `effort` | Optional; forwarded by every reviewer except Cursor and Antigravity (OpenCode receives it as `--variant`). Cursor does not support effort in alternative-selected tuples. |
 | `alternatives` | Ordered reviewer replacements selected by literal, case-sensitive implementer identity prefixes; no match keeps the default tuple. |
 | `maxRounds` | Positive integer; defaults to 3. |
 | `auditPasses` | Non-empty subset of the three example passes; defaults to all three. |

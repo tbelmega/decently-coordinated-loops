@@ -17,7 +17,7 @@ import {reviewAuditPasses, reviewPersonaNames, type ReviewConfig, type ReviewImp
 import {combineReviewPasses, parseReviewPass, type CombinedAuditFinding, type CombinedAuditNote, type ReviewPassResult, type ReviewCoverageManifest} from "./review-audit.ts";
 import {parseItemFileText} from "../parse.ts";
 import {priorityDefinitions} from "./review-prompt.ts";
-import {isReviewerId, type ReviewerId} from "./reviewers.ts";
+import {getReviewer, isReviewerId, type ReviewerId} from "./reviewers.ts";
 import {acquireReviewLock} from "./review-lock.ts";
 import {writeFileAtomically} from "./atomic-write.ts";
 import {matchReviewerAlternative, missingReviewerAlternativeIdentityFields, planReviewerPasses, type ReviewPassTemplate, type ReviewRoutingSelection} from "./reviewer-routing.ts";
@@ -42,6 +42,7 @@ interface DraftAttempt {
   routing?: DraftRoutingEvidence;
   draft?: Snapshot;
   intent?: Snapshot;
+  pinned?: true;
   planned: PassPlan[];
   passes: DraftPass[];
   findings: DraftFinding[];
@@ -164,7 +165,7 @@ function parseRecord(value: unknown): DraftRecord {
       completed++;
     }
     const attempt: DraftAttempt = {round, state: entry.state, startedAt: string(entry.startedAt), planned, passes, findings: [], notes: [],
-      severityFloor: entry.severityFloor, ...(draft ? {draft} : {}), ...(intent ? {intent} : {}),
+      ...(entry.pinned === true ? {pinned:true} : {}), severityFloor: entry.severityFloor, ...(draft ? {draft} : {}), ...(intent ? {intent} : {}),
       ...(entry.authorization !== undefined ? {authorization: string(entry.authorization)} : {}),
       ...(entry.routing !== undefined ? {routing: routing(entry.routing)} : {}),
       ...(entry.error !== undefined ? {error: string(entry.error)} : {})};
@@ -335,7 +336,16 @@ export async function runDraftCommand(command: string, args: string[], resolvePo
         const effort = ("effort" in persona ? persona.effort : undefined) ?? review.effort;
         return {pass: persona.name, ...(isReviewerId(reviewer) ? {reviewer} : {}), ...(model ? {model} : {}), ...(effort ? {effort} : {})};
       });
+      const prior = record.attempts.slice(0,-1).findLast(other =>
+        other.round === round && other.state !== "completed" && other.planned.length > 0 &&
+        other.draft?.digest === attempt.draft?.digest && other.intent?.digest === attempt.intent?.digest);
+      const saved = prior?.pinned ? prior.planned : undefined;
+      if (saved && !(explicitReviewer && flags.has("--model")) &&
+          JSON.stringify(saved.map(p=>p.pass).sort()) !== JSON.stringify(templates.map(p=>p.pass).sort())) {
+        throw new Error("Draft retry differs from saved plan, specify --reviewer and --model");
+      }
       attempt.planned = planReviewerPasses({
+        saved,
         templates,
         ...(matched ? {alternative: matched.alternative} : {}),
         explicit: {
@@ -345,6 +355,9 @@ export async function runDraftCommand(command: string, args: string[], resolvePo
         },
         alternativesEnabled: matched !== undefined,
       });
+      if ((explicitReviewer || saved) && attempt.planned.every(pass => getReviewer(pass.reviewer).needsEvidence)) {
+        attempt.pinned = true;
+      }
       await save(record, directory);
       const coverage = {files: manifest(attempt.draft, attempt.intent).files, instructionFiles: [], callsites: []};
       for (const pass of attempt.planned) {
@@ -356,7 +369,8 @@ export async function runDraftCommand(command: string, args: string[], resolvePo
           priorityDefinitions, ...(attempt.severityFloor ? ["Report P0/P1 in findings and P2/P3 in notes. Do not inflate severity."] : []),
           "DRAFT_REVIEW_INPUT\n" + JSON.stringify({pass: pass.pass, coverage, draft: attempt.draft, intent: attempt.intent,
             previous: record.attempts.slice(0, -1).map((prior) => ({round: prior.round, state: prior.state, findings: prior.findings})), decisions: record.decisions})].join("\n\n");
-        const invocation = await invokePass(pass, {prompt, cwd: repository});
+        const invocation = await invokePass(pass, {prompt, cwd: repository,
+          evidence: getReviewer(pass.reviewer).needsEvidence ? {kind:"draft",paths:coverage.files.map(file=>file.path)} : undefined});
         attempt.passes.push({...pass, result: parseReviewPass(invocation.review, pass.pass, manifest(attempt.draft, attempt.intent), [], draftPassOptions)});
         combined(attempt);
         await save(record, directory);

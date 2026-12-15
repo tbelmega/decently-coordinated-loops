@@ -1,3 +1,4 @@
+import {fakeAgy, neon, pin} from "./fake-agy.ts";
 import {quotaFixture, quotaRoute} from "./quota-fixture.ts";
 import { describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
@@ -4362,6 +4363,39 @@ describe("subscription exhaustion", () => {
     const ledger = () => readItemLedger(repository, "quota");
     return {repository, data, fake, run, ledger, config};
   }
+  test("Neon replaces all passes after a partial failure and confirms a fix after a failed Claude attempt", () => {
+    for (const confirmation of [false, true]) {
+      const {run, ledger, repository, fake} = setup();
+      if (confirmation) {
+        expect(run({LIMIT_PASS: "none", FAKE_FINDINGS_JSON: JSON.stringify([fakeFinding()])}).status).toBe(0);
+        const finding = ledger().rounds[0].findings[0];
+        expect(runDisposition(repository, "quota", finding.id, "accepted", "fix the lock").status).toBe(0);
+        writeFileSync(join(repository, "change.txt"), "recover the lock\n");
+        git(repository, ["commit", "-qam", "Recover lock"]);
+      }
+      writeFileSync(fake.fail, "");
+      expect(run({LIMIT_PASS: confirmation ? "confirmation" : "integration"}).status).toBe(1);
+      const before = ledger();
+      const calls = readFileSync(fake.log, "utf8");
+      const result = run({AGY_BIN: fakeAgy()}, pin);
+      expect(result.stderr).toBe("");
+      expect(result.status).toBe(0);
+      expect(readFileSync(fake.log, "utf8")).toBe(calls);
+      const after = ledger();
+      expect(after.baseSha).toBe(before.baseSha);
+      expect(after.rounds.slice(0, -1)).toEqual(before.rounds);
+      const round = after.rounds.at(-1);
+      expect(round.epoch).toBe(1);
+      expect(round.logicalRound).toBe(confirmation ? 2 : 1);
+      expect(round.routing.retryOf).toBe("E1-R" + round.logicalRound + "-a");
+      expect(round.routing.finalPasses.map((p: {pass: string}) => p.pass)).toContain(
+        confirmation ? "confirmation" : "integration",
+      );
+      for (const pass of round.routing.finalPasses)
+        expect(pass).toMatchObject({reviewer: "antigravity", model: neon, effort: "high"});
+      expect(runStatus(repository, "quota").stdout).toContain("REVIEW_STATUS=passed");
+    }
+  }, 30000);
   test("switches only the exhausted persona and records attribution", () => {
     const {run, ledger} = setup();
     const result = run({LIMIT_PASS: "integration"});
@@ -4537,3 +4571,36 @@ describe("Contributor routing", () => {
     expect(f.calls().map((c) => c.model)).toEqual(["primary", f.model]);
   });
 });
+
+test("explicit Neon retry reviews each occurrence and earns status only with complete evidence", () => {
+  const {repository} = createReviewRepository();
+  const data = mkdtempSync(join(tmpdir(), "review-data-"));
+  writeFileSync(
+    join(data, "loops.json"),
+    JSON.stringify({
+      review: {
+        reviewer: "codex",
+        personas: [
+          ...["diff", "diff", "integration"].map((name) => ({name, fromRound: 1, toRound: 1})),
+          {name: "confirmation", fromRound: 2},
+        ],
+      },
+    }),
+  );
+  for (const mode of ["uncovered", "incomplete", "outside", "ok"]) {
+    const result = runStart(repository, data, "manual", "master", {AGY_BIN: fakeAgy(mode)}, pin);
+    if (mode !== "ok") {
+      expect(result.status).toBe(1);
+      expect(runStatus(repository, "manual").stdout).not.toContain("REVIEW_STATUS=passed");
+      continue;
+    }
+    expect(result.stderr).toBe("");
+    expect(result.status).toBe(0);
+  }
+  const ledger = readItemLedger(repository, "manual");
+  expect(ledger.rounds).toHaveLength(1);
+  expect(ledger.rounds[0].routing.finalPasses.map((p: {model: string}) => p.model)).toEqual([neon, neon, neon]);
+  const status = runStatus(repository, "manual").stdout;
+  expect(status).toContain("REVIEW_STATUS=passed");
+  expect(status).toMatch(/REVIEW_LINE=.*antigravity.*gemini-4-neon-high/);
+}, 30000);

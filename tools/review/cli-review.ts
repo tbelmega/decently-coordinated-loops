@@ -88,6 +88,7 @@ import {
 } from "./review-manifest.ts";
 import { acquireReviewLock } from "./review-lock.ts";
 import { writeFileAtomically } from "./atomic-write.ts";
+import {codeEvidence} from "./neon-evidence.ts";
 import { getReviewer, isReviewerId, reviewerIds, type Reviewer } from "./reviewers.ts";
 import {
   bindImplementerIdentity,
@@ -1558,7 +1559,12 @@ async function startReview(options: StartOptions): Promise<void> {
           ...(remediationRange ? [`${remediationRange.baseSha}..${remediationRange.headSha}`] : []),
           ...(baseDeltaRange ? [`${baseDeltaRange.baseSha}..${baseDeltaRange.headSha}`] : []),
         ];
-        const invocation = await invokePass(planned, {prompt, cwd: repository, ranges}, model => {
+        const evidence = getReviewer(planned.reviewer).needsEvidence
+          ? codeEvidence(repository, ranges, passManifest, [
+              ...ledger.rounds.flatMap(round => round.findings.flatMap(finding => finding.file ? [finding.file] : [])),
+              ...obligations.flatMap(obligation => obligation.doc ? [obligation.doc] : []),
+            ], context.documents, options.dataRepo) : undefined;
+        const invocation = await invokePass(planned, {prompt, cwd: repository, ranges, evidence}, model => {
           if (!options.dataRepo || shadowPlanned.includes(planned)) return undefined;
           const config = loadConfig(options.dataRepo);
           const roots = reviewedRoots(process.env.HOME ?? homedir());
@@ -2343,7 +2349,8 @@ async function main(): Promise<void> {
   } else if (command === "stats") {
     process.stdout.write(runStats(parseStatsOptions(args)));
   } else {
-    throw new Error("usage: cli-review <start|disposition|test-cap-exit|carry-over|status|stats|draft-start|draft-status|draft-disposition> [options]");
+    throw new Error(`usage: cli-review <start|disposition|test-cap-exit|carry-over|status|stats|draft-start|draft-status|draft-disposition> [options]
+start and draft-start accept --reviewer <${reviewerIds.join("|")}> --model <id> [--effort <level>]`);
   }
 }
 

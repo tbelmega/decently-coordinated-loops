@@ -4,7 +4,7 @@ import type {
   ReviewImplementerIdentity,
   ReviewPersonaName,
 } from "../config.ts";
-import {isReviewerId, reviewerIds, type ReviewerId} from "./reviewers.ts";
+import {getReviewer, isReviewerId, reviewerIds, type ReviewerId} from "./reviewers.ts";
 
 export interface ReviewPassTemplate {
   pass: ReviewPersonaName;
@@ -122,7 +122,8 @@ export function planReviewerPasses(input: {
       throw new Error(`no reviewer configured - set review.reviewer in loops.json (run setup) or pass --reviewer <${reviewerIds.join("|")}>`);
     }
     const model = input.explicit.model ?? pass.model;
-    const effort = input.explicit.effort ?? pass.effort;
+    const effort = getReviewer(reviewer).resolveEffort?.(model, input.explicit.effort)
+      ?? input.explicit.effort ?? pass.effort;
     if (input.alternativesEnabled && reviewer === "cursor" && effort) {
       throw new Error("cursor reviewer does not support effort; omit effort or select a reviewer that supports it");
     }
