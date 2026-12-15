@@ -149,7 +149,10 @@ export function codeEvidence(
   // The item is an explicit snapshot in the data repo. A linked project
   // document also has to match the committed blob, never a local override.
   if (documents.length !== manifest.contextReferences.length) throw new Error("Antigravity missing context");
-  const contextPaths = documents.map((doc, index) => {
+  // Findings may cite a document by its manifest name or its absolute
+  // snapshot path. Bind both to the same verified content before accepting it.
+  const contextDigests = new Map<string, string>();
+  documents.forEach((doc, index) => {
     const reference = manifest.contextReferences[index];
     const path = relative(cwd, doc.path);
     if (
@@ -164,7 +167,14 @@ export function codeEvidence(
     } else if (!dataRepo || relative(dataRepo, doc.path).startsWith("../")) {
       throw new Error("Antigravity context outside review roots");
     }
-    return doc.path;
+    const dataPath = dataRepo && relative(dataRepo, doc.path);
+    const portable = dataPath && !dataPath.startsWith("../") ? dataPath : path;
+    if (reference.path !== portable) throw new Error("Antigravity ambiguous context path");
+    for (const name of [doc.path, portable]) {
+      if (contextDigests.has(name) && contextDigests.get(name) !== reference.digest)
+        throw new Error("Antigravity ambiguous context snapshot");
+      contextDigests.set(name, reference.digest);
+    }
   });
   const changes = ranges.map((range) => {
     const [base, head] = range.split("..");
@@ -199,17 +209,19 @@ export function codeEvidence(
   // the current range ends. Keep the original blob with an explicit label.
   const historical = priorFindings.map(({revision, path, required}) => {
     const available = [...new Set([revision, ...revisions])].filter((ref) => trees.get(ref)?.has(path));
-    if (required && !available.length && !contextPaths.includes(path))
+    const contextDigest = contextDigests.get(path);
+    if (required && !available.length && !contextDigest)
       throw new Error("Antigravity missing prior finding evidence: " + path);
     for (const ref of available) include(ref, path);
     return {
       revision,
       path,
       absentAtHead: !trees.get(manifest.headSha)!.has(path),
+      ...(contextDigest ? {contextDigest} : {}),
       ...(!available.includes(revision) ? {unavailable: true} : {}),
     };
   });
-  const paths = [...new Set([...contextPaths, ...[...sources.values()].map((source) => source.path)])];
+  const paths = [...new Set([...contextDigests.keys(), ...[...sources.values()].map((source) => source.path)])];
   const text = JSON.stringify({
     changes,
     historical,

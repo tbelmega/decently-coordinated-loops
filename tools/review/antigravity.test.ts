@@ -1,5 +1,6 @@
 import {TEST_IDENTITIES} from "../test-identities.ts";
 import {test, expect} from "bun:test";
+import {createHash} from "node:crypto";
 import {execFileSync} from "node:child_process";
 import {existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, symlinkSync, unlinkSync} from "node:fs";
 import {tmpdir} from "node:os";
@@ -160,6 +161,29 @@ test("indexed evidence binds unchanged callers to read-only committed bytes and 
   expect(JSON.parse(current.text).historical).toEqual([{...lost, absentAtHead: false, unavailable: true}]);
   expect(current.paths).toContain("index.ts");
   expect(() => codeEvidence(cwd, [range], manifest, ["missing.ts"])).toThrow(/missing/);
+  const dataRepo = mkdtempSync(join(tmpdir(), "context-"));
+  for (const [label, path] of [
+    ["spec", "docs/specs/change.md"],
+    ["item", "items/change.md"],
+  ]) {
+    const doc = {label, path: join(dataRepo, path), content: "Bound " + label};
+    mkdirSync(join(doc.path, ".."), {recursive: true});
+    writeFileSync(doc.path, doc.content);
+    const digest = createHash("sha256").update(doc.content).digest("hex");
+    const scoped = {...manifest, contextReferences: [{label, path, digest}]};
+    const obligation = {revision: priorHead, path, required: true};
+    const supplied = codeEvidence(cwd, [range], scoped, [], [doc], dataRepo, [obligation]);
+    expect(supplied.paths).toContain(path);
+    expect(supplied.paths).toContain(doc.path);
+    expect(JSON.parse(supplied.text).historical).toEqual([
+      {revision: priorHead, path, absentAtHead: true, unavailable: true, contextDigest: digest},
+    ]);
+    expect(() =>
+      codeEvidence(cwd, [range], scoped, [], [doc], dataRepo, [{...obligation, path: "change.md"}]),
+    ).toThrow(/missing prior finding evidence/);
+    const forged = {...scoped, contextReferences: [{label, path: "other.md", digest}]};
+    expect(() => codeEvidence(cwd, [range], forged, [], [doc], dataRepo)).toThrow(/ambiguous context/);
+  }
   manifest.instructionFiles.push("CLAUDE.md");
   expect(prepare).toThrow(/missing/);
 }, 30000);
