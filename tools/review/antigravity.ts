@@ -19,6 +19,24 @@ function failure(details = ""): Error {
   return new Error("Antigravity protocol or isolation failure");
 }
 
+// Only provider diagnostics can classify authentication and capacity.
+// Never inspect echoed prompts, review text or an entire stream for keywords.
+function streamFailure(stdout: string, stderr = ""): Error {
+  const diagnostics = [stderr];
+  for (const line of stdout.split("\n")) {
+    try {
+      const event = JSON.parse(line);
+      const error = event.error ?? event.step_update?.error ?? event.result?.error ?? event.init?.error;
+      if (error) diagnostics.push(JSON.stringify(error));
+    } catch {
+      /* malformed output has no trusted diagnostic */
+    }
+  }
+  return failure(diagnostics.join("\n"));
+}
+
+class IncompleteEvidence extends Error {}
+
 function executable(bin: string): string {
   const candidates = bin.includes("/")
     ? [bin]
@@ -118,7 +136,7 @@ function launch(
       clearTimeout(timer);
       kill();
       if (error) reject(error);
-      else if (probe ? !denied : code !== 0) reject(failure(stderr + stdout));
+      else if (probe ? !denied : code !== 0) reject(streamFailure(stdout, stderr));
       else resolve(stdout);
     });
   });
@@ -140,7 +158,12 @@ function parseStream(stdout: string, model: string, probe: boolean, paths: reado
       )
         throw failure();
     }
-    if (init?.event !== "init" || !init.conversation_id || init.init.model !== model || init.init.permission_mode !== "request-review")
+    if (
+      init?.event !== "init" ||
+      !init.conversation_id ||
+      init.init.model !== model ||
+      init.init.permission_mode !== "request-review"
+    )
       throw failure();
     const end = probe ? undefined : events.pop();
     let finished = false;
@@ -169,6 +192,8 @@ function parseStream(stdout: string, model: string, probe: boolean, paths: reado
     )
       throw failure();
     const answer = result.structured_output;
+    if (answer?.complete === false)
+      throw new IncompleteEvidence("Antigravity reviewer reported incomplete evidence");
     if (
       answer.complete !== true ||
       !answer.review ||
@@ -190,8 +215,9 @@ function parseStream(stdout: string, model: string, probe: boolean, paths: reado
       if (Number.isSafeInteger(value) && value >= 0) tokens[key] = value;
     }
     return {review, ...(Object.keys(tokens).length ? {tokens} : {})};
-  } catch {
-    throw failure(stdout);
+  } catch (error) {
+    if (error instanceof IncompleteEvidence) throw error;
+    throw streamFailure(stdout);
   }
 }
 
@@ -271,7 +297,7 @@ export async function runNeon(
       timeout,
       input,
     );
-    if (trace() !== "DA") throw failure(stdout);
+    if (trace() !== "DA") throw streamFailure(stdout);
     return parseStream(stdout, model, false, evidence.paths);
   } finally {
     rmSync(home, {force: true, recursive: true});

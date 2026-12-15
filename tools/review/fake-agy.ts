@@ -46,7 +46,7 @@ const input = audit ? JSON.parse(audit[1]) : draft ? JSON.parse(draft) : {};
 const coverage = input.coverage ?? {files:input.manifest?.files??[],instructionFiles:[],callsites:[]};
 if (mode==="outside") coverage.callsites=["unknown.ts"];
 if (mode==="uncovered") coverage.files=[];
-const review = {pass:input.pass??"diff",summary:"checked",coverage,obligations:(input.requiredObligationIds??[]).map(findingId=>({findingId,status:"fixed",evidence:"verified"})),findings:[],notes:[]};
+const review = {pass:input.pass??"diff",summary:"check quota and login credentials",coverage,obligations:(input.requiredObligationIds??[]).map(findingId=>({findingId,status:"fixed",evidence:"verified"})),findings:[],notes:[]};
 emit({event:"step_update",step_update:{conversation_id:"session",state:"DONE",step_type:"finish"}});
 const end = {event:"result",result:{conversation_id:"session",status:"SUCCESS",structured_output:{complete:mode!=="incomplete",review},usage:{input_tokens:10,output_tokens:4,total_tokens:14}}};
 if(mode==="result-drift") end.result.model="other";

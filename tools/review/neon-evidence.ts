@@ -17,7 +17,9 @@ const decode = new TextDecoder("utf-8", {fatal: true, ignoreBOM: true});
  * included path to all requested revisions, charge identical content once per
  * path, and reject overflow without trimming. Reference searches start at
  * touched declarations (including edits inside their bodies) and specific
- * paths. Calls and unchanged declarations do not define the search surface.
+ * code paths. Document contents stay in evidence without seeding searches.
+ * Calls and unchanged declarations do not define the search surface. A
+ * signature continuation or template body cannot terminate its declaration.
  * This is a lexical index, so a reviewer needing more must report incomplete.
  */
 function changedSymbols(
@@ -37,21 +39,35 @@ function changedSymbols(
     }
   // A module-local binding cannot be imported by spelling its name elsewhere.
   // Keep explicit re-exports and search the module path for default/aliased imports.
-  const moduleScope = /\.[cm]?[jt]sx?$/.test(path) && /^(?:import|export)\b/m.test(text);
+  // Keep source line numbers and columns. A brace or apparent declaration
+  // in a string, template or comment must not close the current owner.
+  const script = /\.[cm]?[jt]sx?$/.test(path);
+  const code = script
+    ? text.replace(
+        /\/\/[^\n]*|\/\*[\s\S]*?\*\/|`(?:\\[\s\S]|[^`\\])*`|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'/g,
+        (literal) => literal.replace(/[^\n]/g, " "),
+      )
+    : text;
+  const moduleScope = script && /^(?:import|export)\b/m.test(code);
   const namedExports = new Set(
-    Array.from(text.matchAll(/^export\s+(?:type\s+)?\{([^}]*)\}/gm)).flatMap((match) =>
+    Array.from(code.matchAll(/^export\s+(?:type\s+)?\{([^}]*)\}/gm)).flatMap((match) =>
       match[1].split(",").map((binding) => binding.trim().split(/\s+/)[0]),
     ),
   );
   let span = 0;
-  const enclosing: {name: string; indent: number; member: boolean}[] = [];
-  for (const [index, line] of text.split("\n").entries()) {
+  let depth = 0;
+  const enclosing: {name: string; level: number; member: boolean}[] = [];
+  for (const [index, line] of code.split("\n").entries()) {
     const number = index + 1;
     while (spans[span]?.end <= number) span++;
     if (!spans[span]) break;
     const indent = line.search(/\S/);
-    if (indent < 0) continue;
-    while (enclosing.length && enclosing.at(-1)!.indent >= indent) enclosing.pop();
+    // Nesting covers multiline signatures (including parameter objects)
+    // and template-only edits. Keep indentation for non-script languages.
+    const level = script ? depth : indent;
+    if (indent >= 0 && (!script || /^(?:export|import)\b/.test(line))) {
+      while (enclosing.length && enclosing.at(-1)!.level >= level) enclosing.pop();
+    }
     const declaration = line
       .trimStart()
       .replace(/^(?:(?:export|default|declare|public|protected|private|static|async|abstract|pub)\s+)+/, "");
@@ -61,12 +77,21 @@ function changedSymbols(
     const method = /^([\w$]+)\s*\([^();]*\)\s*(?::[^{}]+)?\s*\{/.exec(declaration)?.[1];
     const name = binding ?? method;
     if (name && !["if", "for", "while", "switch", "catch", "return"].includes(name)) {
+      while (enclosing.length && enclosing.at(-1)!.level >= level) enclosing.pop();
       const visible =
-        method || (indent === 0 && (!moduleScope || /^export\b/.test(line) || namedExports.has(name)));
-      if (visible) enclosing.push({name, indent, member: !!method});
+        method || (level === 0 && (!moduleScope || /^export\b/.test(line) || namedExports.has(name)));
+      if (visible) enclosing.push({name, level, member: !!method});
     }
     if (number >= spans[span].start)
       for (const owner of enclosing) (owner.member ? members : symbols).add(owner.name);
+    if (script) {
+      for (const delimiter of line.match(/[{}()[\]]/g) ?? []) {
+        depth = Math.max(0, depth + ("({[".includes(delimiter) ? 1 : -1));
+      }
+      if (/[};]\s*$/.test(line)) {
+        while (enclosing.length && enclosing.at(-1)!.level >= depth) enclosing.pop();
+      }
+    }
   }
   return symbols;
 }
@@ -173,9 +198,9 @@ export function codeEvidence(
       ] as const) {
         if (!name) continue;
         const text = include(revision, name);
-        terms.add(name);
         const {name: stem, ext} = posix.parse(name);
         if ([".md", ".mdx", ".txt", ".rst"].includes(ext.toLowerCase())) continue;
+        terms.add(name);
         if (stem !== "index" && ext) terms.add("/" + stem);
         for (const symbol of changedSymbols(name, text, patch, revision === base, members)) terms.add(symbol);
         for (const match of text.matchAll(

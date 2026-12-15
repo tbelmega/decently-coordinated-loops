@@ -44,7 +44,22 @@ test("bound evidence finds the unchanged caller, refuses missing inputs and igno
       "  }",
       "}",
       "export function unrelated() { return join('a', 'b'); }",
-      "export function computeTotal(values) {",
+      "export function message() {",
+      "  return `",
+      "revision " + n,
+      "`;",
+      "}",
+      "export function fromOptions(options: {",
+      "  count: number,",
+      "}) {",
+      "  return options.count + " + n + ";",
+      "}",
+      "export function computeTotal(",
+      "  values: number[],",
+      "): number {",
+      "  const template = `",
+      "} ignored text",
+      "`;",
       "  const local = values.map(value => Number(value) + " + n + ");",
       "  return local.length + " + n + ";",
       "}",
@@ -75,6 +90,10 @@ test("bound evidence finds the unchanged caller, refuses missing inputs and igno
   });
   const prepare = () => codeEvidence(cwd, [range], manifest, []);
   const evidence = prepare();
+  expect(JSON.parse(evidence.text).search.terms).toContain("computeTotal");
+  expect(JSON.parse(evidence.text).search.terms).toContain("fromOptions");
+  expect(JSON.parse(evidence.text).search.terms).toContain("message");
+  expect(JSON.parse(evidence.text).search.terms).not.toContain("skills/example/SKILL.md");
   expect(evidence.text).toContain("caller");
   expect(evidence.paths).not.toContain("noise.ts");
   expect(evidence.text).toContain("worker.run(42)");
@@ -153,5 +172,16 @@ test("a forged success cannot hide model drift, extra errors or incomplete explo
         {},
       ),
     ).rejects.toThrow(/Antigravity/);
+  }
+});
+
+test("review text cannot misclassify protocol errors or incomplete evidence", async () => {
+  for (const mode of ["incomplete", "exit", "outside", "result-drift"]) {
+    const result = runNeon(
+      fakeAgy(mode),
+      {cwd: tmpdir(), prompt: "check login quota", model: neon, evidence: {kind: "draft", paths: []}},
+      {},
+    );
+    await expect(result).rejects.toThrow(mode === "incomplete" ? /incomplete evidence/ : /protocol/);
   }
 });
