@@ -12,6 +12,65 @@ export type PreparedEvidence =
 const limit = 2 ** 21;
 const decode = new TextDecoder("utf-8", {fatal: true, ignoreBOM: true});
 
+/**
+ * Evidence invariants: include complete changed sources and diffs, bind every
+ * included path to all requested revisions, charge identical content once per
+ * path, and reject overflow without trimming. Reference searches start at
+ * touched declarations (including edits inside their bodies) and specific
+ * paths. Calls and unchanged declarations do not define the search surface.
+ * This is a lexical index, so a reviewer needing more must report incomplete.
+ */
+function changedSymbols(
+  path: string,
+  text: string,
+  patch: string | undefined,
+  before: boolean,
+  members: Set<string>,
+): Set<string> {
+  const symbols = new Set<string>();
+  const spans: {start: number; end: number}[] = [];
+  if (patch === undefined) spans.push({start: 1, end: Infinity});
+  else
+    for (const hunk of patch.matchAll(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/gm)) {
+      const start = Number(hunk[before ? 1 : 3]);
+      spans.push({start, end: start + Number(hunk[before ? 2 : 4] ?? 1)});
+    }
+  // A module-local binding cannot be imported by spelling its name elsewhere.
+  // Keep explicit re-exports and search the module path for default/aliased imports.
+  const moduleScope = /\.[cm]?[jt]sx?$/.test(path) && /^(?:import|export)\b/m.test(text);
+  const namedExports = new Set(
+    Array.from(text.matchAll(/^export\s+(?:type\s+)?\{([^}]*)\}/gm)).flatMap((match) =>
+      match[1].split(",").map((binding) => binding.trim().split(/\s+/)[0]),
+    ),
+  );
+  let span = 0;
+  const enclosing: {name: string; indent: number; member: boolean}[] = [];
+  for (const [index, line] of text.split("\n").entries()) {
+    const number = index + 1;
+    while (spans[span]?.end <= number) span++;
+    if (!spans[span]) break;
+    const indent = line.search(/\S/);
+    if (indent < 0) continue;
+    while (enclosing.length && enclosing.at(-1)!.indent >= indent) enclosing.pop();
+    const declaration = line
+      .trimStart()
+      .replace(/^(?:(?:export|default|declare|public|protected|private|static|async|abstract|pub)\s+)+/, "");
+    const binding = /^(?:function\*?|class|def|func|fn|interface|type|enum|struct|const|let|var)\s+([\w$]+)/.exec(
+      declaration,
+    )?.[1];
+    const method = /^([\w$]+)\s*\([^();]*\)\s*(?::[^{}]+)?\s*\{/.exec(declaration)?.[1];
+    const name = binding ?? method;
+    if (name && !["if", "for", "while", "switch", "catch", "return"].includes(name)) {
+      const visible =
+        method || (indent === 0 && (!moduleScope || /^export\b/.test(line) || namedExports.has(name)));
+      if (visible) enclosing.push({name, indent, member: !!method});
+    }
+    if (number >= spans[span].start)
+      for (const owner of enclosing) (owner.member ? members : symbols).add(owner.name);
+  }
+  return symbols;
+}
+
 export function codeEvidence(
   cwd: string,
   ranges: string[],
@@ -48,25 +107,28 @@ export function codeEvidence(
     }
     trees.set(revision, tree);
   }
-  const sources = new Map<string, {revision: string; path: string; text: string}>();
+  const sources = new Map<string, {revisions: string[]; path: string; text: string}>();
   const terms = new Set<string>();
+  const members = new Set<string>();
   let bytes = 0;
   function count(text: string) {
     bytes += Buffer.byteLength(text);
     if (bytes > limit) throw new Error("Antigravity evidence exceeds input limit");
   }
   function include(revision: string, path: string) {
-    const key = revision + ":" + path;
-    if (!sources.has(key)) {
-      const id = trees.get(revision)?.get(path);
-      if (!id || /[\r\n\t]/.test(path))
-        throw new Error("Antigravity missing or ambiguous required source: " + path);
+    const id = trees.get(revision)?.get(path);
+    if (!id || /[\r\n\t]/.test(path)) throw new Error("Antigravity missing or ambiguous required source: " + path);
+    const key = id + ":" + path;
+    let source = sources.get(key);
+    if (!source) {
       const text = git(["cat-file", "blob", id]);
       count(text);
       if (text.includes("\0")) throw new Error("Antigravity cannot review binary evidence");
-      sources.set(key, {revision, path, text});
+      source = {revisions: [], path, text};
+      sources.set(key, source);
     }
-    return sources.get(key)!.text;
+    if (!source.revisions.includes(revision)) source.revisions.push(revision);
+    return source.text;
   }
   // The item is an explicit snapshot in the data repo. A linked project
   // document also has to match the committed blob, never a local override.
@@ -102,6 +164,9 @@ export function codeEvidence(
       const before = status === "A" ? null : path;
       const after = status === "D" ? null : status.startsWith("R") ? fields[i++] : path;
       files.push({status, before, after});
+      const oldId = before && trees.get(base)!.get(before);
+      const newId = after && trees.get(head)!.get(after);
+      const patch = oldId && newId ? git([...args, "-U0", oldId, newId]) : undefined;
       for (const [revision, name] of [
         [base, before],
         [head, after],
@@ -109,14 +174,10 @@ export function codeEvidence(
         if (!name) continue;
         const text = include(revision, name);
         terms.add(name);
-        terms.add(posix.parse(name).name);
-        // Include declarations even when only their body changed.
-        for (const match of text.matchAll(
-          /\b(?:function\*?|class|def|func|fn|interface|type|const|let|var|enum|struct)\s+([\w$]+)|\b([\w$]+)\s*\(/g,
-        )) {
-          const symbol = match[1] ?? match[2];
-          if (!["if", "for", "while", "switch", "catch", "return"].includes(symbol)) terms.add(symbol);
-        }
+        const {name: stem, ext} = posix.parse(name);
+        if ([".md", ".mdx", ".txt", ".rst"].includes(ext.toLowerCase())) continue;
+        if (stem !== "index" && ext) terms.add("/" + stem);
+        for (const symbol of changedSymbols(name, text, patch, revision === base, members)) terms.add(symbol);
         for (const match of text.matchAll(
           /(?:\bfrom\s*|\b(?:require|import)\s*\(?\s*)["'](\.\.?\/[^"'\n]+)["']/g,
         )) {
@@ -144,20 +205,28 @@ export function codeEvidence(
     for (const revision of matches) include(revision, path);
   }
   const search = [...terms].filter(Boolean).sort();
+  // A method called run is referenced as an access, not by every use of
+  // the English word. Search literal member syntax without word boundaries.
+  const accesses = [...members].sort().flatMap((name) => ["." + name, '["' + name + '"]', "['" + name + "']"]);
   const matches = revisions.map((revision) => {
-    const paths = search.length
-      ? git(["grep", "--no-textconv", "-Ilz", "-w", "-F", "-f", "-", revision, "--"], search.join("\n") + "\n")
-          .split("\0")
-          .filter(Boolean)
-          .map((value) => value.slice(revision.length + 1))
-      : [];
+    function find(patterns: string[], flags: string[]) {
+      if (!patterns.length) return [];
+      return git(
+        ["grep", "--no-textconv", "-Ilz", ...flags, "-F", "-f", "-", revision, "--"],
+        patterns.join("\n") + "\n",
+      )
+        .split("\0")
+        .filter(Boolean)
+        .map((value) => value.slice(revision.length + 1));
+    }
+    const paths = [...new Set([...find(search, ["-w"]), ...find(accesses, [])])].sort();
     for (const path of paths) include(revision, path);
     return {revision, paths};
   });
   const paths = [...new Set([...contextPaths, ...[...sources.values()].map((source) => source.path)])];
   const text = JSON.stringify({
     changes,
-    search: {scope: "tracked text, whole words", terms: search, matches},
+    search: {scope: "tracked text, whole words", terms: search, literalMemberAccesses: accesses, matches},
     sources: [...sources.values()],
   });
   return {kind: "code", paths, text};

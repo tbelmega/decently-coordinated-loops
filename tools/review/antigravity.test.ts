@@ -36,12 +36,30 @@ test("bound evidence finds the unchanged caller, refuses missing inputs and igno
     git("commit", "-qm", "snapshot");
     return git("rev-parse", "HEAD");
   };
-  writeFileSync(join(cwd, "api.ts"), "export function computeTotal(){return 1}\n");
+  const source = (n: number) =>
+    [
+      "export class Worker {",
+      "  run(value) {",
+      "    return value + " + n + ";",
+      "  }",
+      "}",
+      "export function unrelated() { return join('a', 'b'); }",
+      "export function computeTotal(values) {",
+      "  const local = values.map(value => Number(value) + " + n + ");",
+      "  return local.length + " + n + ";",
+      "}",
+    ].join("\n");
+  writeFileSync(join(cwd, "index.ts"), source(1));
+  mkdirSync(join(cwd, "skills/example"), {recursive: true});
+  writeFileSync(join(cwd, "skills/example/SKILL.md"), "Use native prompts (preferred).");
+  writeFileSync(join(cwd, "worker.ts"), "worker.run(42)");
+  writeFileSync(join(cwd, "noise.ts"), "run index SKILL prompts local unrelated() join() map() ".repeat(50000));
   writeFileSync(join(cwd, "other.ts"), "computeTotal(); // caller\n");
   writeFileSync(join(cwd, "AGENTS.md"), "bound rules");
   symlinkSync("other.ts", join(cwd, "link"));
   const baseSha = commit();
-  writeFileSync(join(cwd, "api.ts"), "export function computeTotal(){return 2}\n");
+  writeFileSync(join(cwd, "index.ts"), source(2));
+  writeFileSync(join(cwd, "skills/example/SKILL.md"), "Use native prompts (required).");
   const headSha = commit();
   for (const file of ["other.ts", "AGENTS.md", "CLAUDE.md"])
     writeFileSync(join(cwd, file), "DIRTY computeTotal()");
@@ -58,6 +76,14 @@ test("bound evidence finds the unchanged caller, refuses missing inputs and igno
   const prepare = () => codeEvidence(cwd, [range], manifest, []);
   const evidence = prepare();
   expect(evidence.text).toContain("caller");
+  expect(evidence.paths).not.toContain("noise.ts");
+  expect(evidence.text).toContain("worker.run(42)");
+  expect(JSON.parse(evidence.text).sources).toContainEqual({
+    path: "other.ts",
+    revisions: [baseSha, headSha],
+    text: "computeTotal(); // caller\n",
+  });
+  expect(evidence.text.match(/computeTotal\(\); \/\/ caller/g)).toHaveLength(1);
   expect(evidence.text).toContain("bound rules");
   expect(evidence.text).not.toContain("DIRTY");
   expect(evidence.paths).not.toContain("link");
