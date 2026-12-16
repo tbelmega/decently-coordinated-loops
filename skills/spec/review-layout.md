@@ -1,7 +1,8 @@
-# Final review layout
+# Human review layout
 
-For the spec skill's finalization step only, not for interviewing or early drafts. A reordering
-checklist, not a form: keep only relevant sections and never invent content to fill a heading.
+Use when rewriting a draft for whole-document review, including before finalization.
+Keep exploration free-form. Use only sections that help this reader decide or implement.
+Leave the implementation guidance tail for finalization.
 
 ```md
 Status: Draft - not for implementation

@@ -51,8 +51,8 @@ pass. The spec file itself is never skipped.
    compaction or crash away from lost. Don't let draft wording turn assumptions into
    requirements the user never agreed to. A draft may list open questions, but is not
    approval-ready while any would materially change scope, behavior, ownership, acceptance
-   criteria or implementation cost. Structure the draft freely; review-layout.md is for
-   finalization only.
+   criteria or implementation cost. Keep a free-form record of exploration. Never use the review layout
+   as an interview agenda, checklist or constraint on reasoning.
 5. **Pivot to proposing.** Once purpose and rough scope are settled, stop interviewing and
    propose: a concrete draft surfaces the remaining requirements faster than abstract
    questions. Offer 2-3 approaches where trade-offs genuinely differ; lead with your
@@ -69,8 +69,19 @@ pass. The spec file itself is never skipped.
      confirm each as current scope, deferred scope, out of scope or a prohibited outcome (see
      Scope); record them in the spec as labeled decisions, not prose the user is assumed to
      have absorbed.
-7. **Present the design** in one pass; go section by section only when it is too large to
-   review in one sitting.
+7. **Prepare for human review.** Before asking the user to read or judge the document as a
+   whole, rewrite it for that reader, even on the first handoff of a draft with open questions.
+   Discussing one idea or decision during exploration does not trigger this step.
+   - Human attention is the bottleneck. Lead with what changes and why, then surface the
+     decisions, recommendations, trade-offs and risks that could change approval. Give each
+     decision enough context to judge it on first reading. Move implementation detail down.
+   - Distinguish agreed requirements, proposals and open questions. Label every illustrative
+     example explicitly and use it only when it makes the idea easier to grasp.
+   - Use [review-layout.md](review-layout.md) to reorder the draft. Write the Review summary
+     last. Can someone stop after the opening and still understand the proposal and judge
+     every outstanding decision? Revise until they can. Present in one pass when practical.
+   - Keep Draft status. Preparing a readable draft does not trigger independent review,
+     finalization or approval.
 8. **Finalize and gate** when the user asks for it, once the direction is settled; run no
    independent review loop during exploratory drafting.
    1. Ask every remaining material question directly, with a recommendation, and update the
@@ -81,8 +92,8 @@ pass. The spec file itself is never skipped.
    3. If the spec outgrew one implementation cycle, propose a split (see Scope). Add a Mermaid
       diagram only where a picture clarifies.
    4. Reconcile the Deferred scope ledger.
-   5. Write the Review summary from the finished body, reorder the whole spec with
-      [review-layout.md](review-layout.md), and append the Implementation guidance tail.
+   5. Incorporate feedback, append the Implementation guidance tail and refresh the
+      review preparation from step 7 before presenting the revised document.
    6. Where loops-review is available and a reviewer is configured, use its draft-finalization
       procedure: one independent round plus relevant fixes. Otherwise follow any configured
       project design review, and say so when none is available. Findings authorize
@@ -104,7 +115,7 @@ revision approved. Regenerate the Review summary with new [added] items called o
 
 ## Review Summary
 
-Every finalized spec opens with a Review summary for a tired reviewer, in plain words without
+Every spec presented for human review opens with a Review summary for a tired reviewer, in plain words without
 architecture vocabulary, followed by the other front sections from review-layout.md. Order the
 front by what the user most needs to notice and judge, not by conversation chronology or build
 order: a reviewer who reads only the first quarter must meet every decision, assumption, scope
@@ -116,8 +127,8 @@ boundary, deferral, exclusion and risk they could reasonably object to.
   and why.
 - What this deliberately does not do.
 
-Write it last, from the finished body, and regenerate it (and reorder the spec) on every
-revision: a summary written before the body is a plan, and a stale one is wrong exactly where
+Write it last, from the finished body, and regenerate it (and reorder the spec) before each
+whole-document handoff: a summary written before the body is a plan, and a stale one is wrong exactly where
 review matters most. [added] tags live only here, not inline in body sections. The body stays
 as detailed as the implementer needs.
 
