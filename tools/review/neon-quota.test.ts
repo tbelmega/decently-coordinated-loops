@@ -15,7 +15,7 @@ import {getReviewer, SubscriptionExhausted, type ReviewRequest} from "./reviewer
 import {invokePass} from "./invoke-pass.ts";
 import type {ReviewPassSelection} from "./reviewer-routing.ts";
 
-test("only explicit usage exhaustion authorizes fallback", async () => {
+test("explicit usage exhaustion and login failures switch to the configured Claude reviewer", async () => {
   const primary = getReviewer("antigravity");
   const secondary = getReviewer("claude");
   const originalPrimary = primary.invoke;
@@ -23,18 +23,30 @@ test("only explicit usage exhaustion authorizes fallback", async () => {
   let calls = 0;
   try {
     secondary.invoke = async () => { calls++; return {text: "ok"} as never; };
-    for (const detail of ["usage_limit_reached", "individual quota reached", "rate limit", "resource exhausted", "quota exceeded per minute", "RESOURCE_EXHAUSTED: rate limit, quota exceeded per minute", "login unavailable", "invalid output"]) {
+    const exhausted = ["usage_limit_reached", "individual quota reached"];
+    const login = ["login unavailable", "Please sign in to view available models.", "not authenticated", "keyring locked"];
+    const other = ["rate limit", "resource exhausted", "quota exceeded per minute",
+      "RESOURCE_EXHAUSTED: rate limit, quota exceeded per minute", "login credentials documentation",
+      "rate limit: sign in", "invalid output"];
+    for (const detail of [...exhausted, ...login, ...other]) {
       primary.invoke = async () => { throw antigravityFailure(detail); };
       const pass: ReviewPassSelection = {pass: "diff", reviewer: "antigravity", model: "gemini-4-neon-high", onQuotaExhausted: {reviewer: "claude", model: "claude-opus-5-5"}};
       const request = {cwd: ".", prompt: "synthetic"} as ReviewRequest;
-      if (["usage_limit_reached", "individual quota reached"].includes(detail)) {
+      if (exhausted.includes(detail)) {
         expect(antigravityFailure(detail)).toBeInstanceOf(SubscriptionExhausted);
-        await invokePass(pass, request);
-        expect(pass.reviewer).toBe("claude");
-        expect(pass.onQuotaExhausted).toBeUndefined();
-      } else await expect(invokePass(pass, request)).rejects.toThrow();
+      } else if (other.includes(detail)) {
+        await expect(invokePass(pass, request)).rejects.toThrow();
+        continue;
+      }
+      const expected = exhausted.includes(detail) ? "usage_limit_reached" : "login_unavailable";
+      await expect(invokePass({...pass, onQuotaExhausted: undefined}, request)).rejects.toThrow();
+      await invokePass(pass, request);
+      expect(pass.switchedFrom?.reason).toBe(expected);
+      expect(quotaEvidence({...pass}).switchedFrom?.reason).toBe(expected);
+      expect(pass.reviewer).toBe("claude");
+      expect(pass.onQuotaExhausted).toBeUndefined();
     }
-    expect(calls).toBe(2);
+    expect(calls).toBe(exhausted.length + login.length);
   } finally { primary.invoke = originalPrimary; secondary.invoke = originalSecondary; }
 });
 
@@ -71,4 +83,10 @@ test("macOS plans Claude before preparing Neon evidence", () => {
   const input = {templates: [{pass: "diff" as const, reviewer: "codex" as const}], alternative: {when: {model: "writer"}, reviewer: "antigravity" as const, model: "gemini-4-neon-high", onQuotaExhausted: {reviewer: "claude" as const, model: "claude-opus-5-5"}}, explicit: {}, alternativesEnabled: true, platform: "darwin" as const};
   expect(planReviewerPasses(input)[0]).toMatchObject({reviewer: "claude", switchedFrom: {reason: "unsupported_platform"}});
   expect(planReviewerPasses({...input, explicit: {model: "gemini-4-neon-high"}})[0]?.reviewer).toBe("antigravity");
+});
+
+test("login failure evidence cannot authorize a Claude to OpenCode switch", () => {
+  expect(() => quotaEvidence({reviewer: "opencode", switchedFrom: {
+    reviewer: "claude", reason: "login_unavailable", destination: "default",
+  }})).toThrow("invalid quota switch evidence");
 });

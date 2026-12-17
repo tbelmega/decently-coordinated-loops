@@ -1,4 +1,4 @@
-import {getReviewer, UnsupportedReviewPlatform, SubscriptionExhausted, type ReviewerInvocation, type ReviewRequest} from "./reviewers.ts";
+import {AntigravityLoginUnavailable, getReviewer, UnsupportedReviewPlatform, SubscriptionExhausted, type ReviewerInvocation, type ReviewRequest} from "./reviewers.ts";
 import {contributorModel, quotaPair} from "./quota.ts";
 import type {ReviewPassSelection} from "./reviewer-routing.ts";
 
@@ -23,8 +23,13 @@ export async function invokePass(
     return await getReviewer(pass.reviewer).invoke({...request, model: pass.model, effort: pass.effort});
   } catch (error) {
     const fallback = pass.onQuotaExhausted;
-    const unsupported = error instanceof UnsupportedReviewPlatform && pass.reviewer === "antigravity" && fallback?.reviewer === "claude";
-    if ((!unsupported && !(error instanceof SubscriptionExhausted)) || (pass.reviewer !== "claude" && pass.reviewer !== "antigravity") || !fallback || !quotaPair(pass.reviewer, fallback.reviewer)) throw error;
+    if (pass.reviewer !== "antigravity" && pass.reviewer !== "claude") throw error;
+    if (!fallback || !quotaPair(pass.reviewer, fallback.reviewer)) throw error;
+    const reason = error instanceof SubscriptionExhausted ? "usage_limit_reached"
+      : pass.reviewer === "antigravity" && error instanceof UnsupportedReviewPlatform ? "unsupported_platform"
+      : pass.reviewer === "antigravity" && error instanceof AntigravityLoginUnavailable ? "login_unavailable"
+      : undefined;
+    if (!reason) throw error;
     const fallbackInput = (): ReviewRequest => {
       if (fallbackRequest) return fallbackRequest();
       if (request.evidence?.kind === "code") throw new Error("Code fallback requires a target-specific prompt");
@@ -37,7 +42,7 @@ export async function invokePass(
       reviewer: pass.reviewer,
       model: pass.model,
       effort: pass.effort,
-      reason: unsupported ? "unsupported_platform" : "usage_limit_reached",
+      reason,
       destination: prepared ? "public" : "default",
     };
     delete pass.onQuotaExhausted;

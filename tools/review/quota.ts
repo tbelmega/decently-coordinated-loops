@@ -22,7 +22,7 @@ export interface QuotaEvidence {
     reviewer: "claude" | "antigravity";
     model?: string;
     effort?: string;
-    reason: "usage_limit_reached" | "unsupported_platform";
+    reason: "usage_limit_reached" | "unsupported_platform" | "login_unavailable";
     destination: "default" | "public";
   };
 }
@@ -94,7 +94,7 @@ export function quotaEvidence(input: Record<string, unknown>): QuotaEvidence {
       !object(source) ||
       !((source.reviewer === "claude" && input.reviewer === "opencode") ||
         (source.reviewer === "antigravity" && input.reviewer === "claude" && source.destination === "default")) ||
-      (source.reason !== "usage_limit_reached" && !(source.reason === "unsupported_platform" && source.reviewer === "antigravity")) ||
+      (source.reason !== "usage_limit_reached" && !((source.reason === "unsupported_platform" || source.reason === "login_unavailable") && source.reviewer === "antigravity")) ||
       input.onQuotaExhausted !== undefined ||
       (source.destination !== "public" && source.destination !== "default") ||
       (source.model !== undefined && typeof source.model !== "string") ||

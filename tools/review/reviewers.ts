@@ -100,6 +100,10 @@ export function usageTokens(usage: unknown): ReviewerTokens | undefined {
   };
 }
 
+export class AntigravityLoginUnavailable extends Error {
+  constructor() { super("Antigravity login unavailable, check agy authentication and OS keyring"); }
+}
+
 export class UnsupportedReviewPlatform extends Error {
   constructor() { super("Antigravity isolation is unsupported on macOS"); }
 }

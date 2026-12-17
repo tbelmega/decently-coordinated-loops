@@ -2,7 +2,7 @@ import {spawnReviewer} from "./neon-sandbox.ts";
 import type {IndexedFile} from "./neon-evidence.ts";
 import {accessSync, constants, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from "node:fs";
 import {isAbsolute, join} from "node:path";
-import {UnsupportedReviewPlatform, SubscriptionExhausted, type ReviewerInvocation, type ReviewRequest} from "./reviewers.ts";
+import {AntigravityLoginUnavailable, UnsupportedReviewPlatform, SubscriptionExhausted, type ReviewerInvocation, type ReviewRequest} from "./reviewers.ts";
 
 export function neonEffort(model?: string, effort?: string): string {
   const level = model?.match(/^gemini-4-neon-(low|medium|high|xhigh)$/)?.[1];
@@ -19,8 +19,9 @@ export function antigravityFailure(details = ""): Error {
     return new SubscriptionExhausted("Antigravity");
   if (/quota|rate.limit|resource.exhausted|too many requests/i.test(details))
     return new Error("Antigravity quota exhausted");
-  if (/unauthenticated|not authenticated|sign.in|log.in|login|keyring|credential/i.test(details)) {
-    return new Error("Antigravity login unavailable, check agy authentication and OS keyring");
+  // Only explicit authentication failures authorize sending the pass to Claude.
+  if (/\b(?:unauthenticated|not authenticated|not logged in|not signed in|please (?:sign|log) in|(?:sign[ -]?in|login|authentication|keyring) (?:is )?(?:failed|required|unavailable|locked)|(?:invalid|expired|missing) credentials)\b/i.test(details)) {
+    return new AntigravityLoginUnavailable();
   }
   return new Error("Antigravity protocol or isolation failure");
 }
