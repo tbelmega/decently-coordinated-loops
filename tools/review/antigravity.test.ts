@@ -77,9 +77,11 @@ test("worktree review reads unchanged callers directly and retains committed cha
   writeFileSync(join(cwd, "other.ts"), "computeTotal(); // caller\n");
   writeFileSync(join(cwd, "AGENTS.md"), "bound rules");
   symlinkSync("other.ts", join(cwd, "link"));
+  writeFileSync(join(cwd, "before.ts"), "export const renamed = true;");
   const baseSha = commit();
   writeFileSync(join(cwd, "gone.ts"), "export const deletedSource = true;");
   const priorHead = commit();
+  git("mv", "before.ts", "after.ts");
   unlinkSync(join(cwd, "gone.ts"));
   writeFileSync(join(cwd, "index.ts"), source(2));
   writeFileSync(join(cwd, "skills/example/SKILL.md"), "Use native prompts (required).");
@@ -128,6 +130,11 @@ test("worktree review reads unchanged callers directly and retains committed cha
   expect(evidence.text).toContain("bound rules");
   expect(evidence.text).not.toContain("DIRTY");
   expect(evidence.paths).not.toContain("link");
+  expect(evidence.tracked.has("gone.ts")).toBe(false);
+  const ranges = [range, priorHead + ".." + headSha];
+  const remediation = codeEvidence(cwd, ranges, manifest, []);
+  const cited = await runNeon(fakeAgy("endpoints"), {...request, ranges, evidence: remediation}, {});
+  expect(cited.review).toMatchObject({coverage: {callsites: ["before.ts:1", "gone.ts:1"]}});
   const historical = codeEvidence(cwd, [range], manifest, [], [], undefined, [
     {revision: priorHead, path: "gone.ts"},
   ]);

@@ -28,7 +28,7 @@ if (mode==="timeout") await Bun.sleep(60000);
 if (!args.includes("--model="+model) || !args.includes("--disable-slash-commands") || args.some(x=>x.includes("effort")||x.includes("PRIVATE"))) process.exit(7);
 const content = JSON.parse(await Bun.stdin.text()).message.content;
 const emit = value => console.log(JSON.stringify(value));
-emit({event:"init",conversation_id:"session",init:{permission_mode:"request-review",model:mode==="drift"?"other":model}});
+emit({event:"init",conversation_id:"session",init:{permission_mode:code?"always-proceed":"request-review",model:mode==="drift"?"other":model}});
 const hooks = code ? null : JSON.parse(fs.readFileSync(config+"/hooks.json"));
 const command = code ? null : Object.values(hooks)[0].PreToolUse[0].hooks[0].command;
 function hook(name,args={}) {
@@ -46,6 +46,7 @@ if (code) {
     step("ACTIVE");
     if(mode!=="missing-result") step("DONE");
   }
+  if (mode==="endpoints") calls.push("before.ts:1", "gone.ts:1");
   if (mode==="dirty") fs.writeFileSync("unexpected.txt","unexpected");
 }
 if (!code && hook("finish")==="deny") {

@@ -61,7 +61,7 @@ export interface Reviewer {
   /** The env var that overrides the CLI binary, and its default. */
   readonly binEnv: string;
   readonly defaultBin: string;
-  /** A tool-free adapter consumes frozen inputs and retains explicit draft pins. */
+  /** Prepare committed range evidence for code and retain explicit pins for tool-free drafts. */
   readonly needsEvidence?: boolean;
   readonly resolveEffort?: (model?: string, explicit?: string) => string;
   /** Runs the reviewer and returns the raw parsed JSON (validated by the caller).

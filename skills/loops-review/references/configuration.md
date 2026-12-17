@@ -18,7 +18,8 @@ Code review runs in the current worktree using the local CLI profile and
 inspection of the committed Git ranges. The CLI can still write files and
 read local configuration. DCL rejects a changed HEAD or dirty worktree after
 the pass, excluding ignored files and `.reviews/`. These checks cannot detect
-writes outside the repository or edits reverted before the check. Inspect any
+changes to Git configuration, hooks or other refs, a branch switch at the same
+commit, writes outside the repository or edits reverted before the check. Inspect any
 unexpected changes before retrying. Caller citations are checked against
 known paths, not proof that the reviewer read every file.
 

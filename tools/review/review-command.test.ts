@@ -4382,8 +4382,8 @@ describe("subscription exhaustion", () => {
     const calls = readFileSync(fake.log, "utf8").trim().split("\n").map(line => JSON.parse(line));
     for (const call of calls) {
       expect(call.prompt).toContain("Do not edit files, commit, push, fetch, or use the network");
-      expect(call.prompt).not.toContain("Use only supplied evidence");
-      expect(call.prompt).not.toContain("use read_file only on exact indexed locations");
+      expect(call.prompt).not.toContain("Conduct a read-only review in the current worktree");
+      expect(call.prompt).not.toContain("COMMITTED_CHANGES=");
     }
     expect(ledger().rounds[0].routing.finalPasses.every((pass: {reviewer: string}) => pass.reviewer === "claude")).toBe(true);
   }, 30000);

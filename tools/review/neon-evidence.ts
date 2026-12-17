@@ -158,6 +158,11 @@ export function codeEvidence(
     sources: [...sources.values()],
   });
   if (Buffer.byteLength(text) > limit) throw new Error("Antigravity evidence exceeds input limit");
-  // Validate repository citations locally. Unchanged files are read on demand.
-  return {kind: "code", paths, text, tracked: new Set(trees.get(manifest.headSha)!.keys())};
+  // A rename source or a deleted caller may exist only at an earlier
+  // endpoint. Unrelated historical trees do not authorize citations.
+  const tracked = new Set<string>();
+  for (const revision of revisions) {
+    for (const path of trees.get(revision)!.keys()) tracked.add(path);
+  }
+  return {kind: "code", paths, text, tracked};
 }
