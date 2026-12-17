@@ -13,8 +13,9 @@ import type {PreparedEvidence} from "./neon-evidence.ts";
 import { spawn } from "node:child_process";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
+import {reviewSchema} from "./review-schema.ts";
+import type {RequiredReviewObligation} from "./review-audit.ts";
 
 export const reviewerIds = ["codex", "claude", "cursor", "grok", "opencode", "kiro", "antigravity"] as const;
 export type ReviewerId = (typeof reviewerIds)[number];
@@ -36,6 +37,7 @@ export interface ReviewRequest {
   /** Committed ranges (`base..head`) the prompt asks about. Adapters whose reviewer
    * has no shell inline these diffs; the others let the reviewer run git itself. */
   ranges?: string[];
+  requiredObligations?: readonly RequiredReviewObligation[];
   evidence?: PreparedEvidence;
 }
 
@@ -65,12 +67,6 @@ export interface Reviewer {
   /** Runs the reviewer and returns the raw parsed JSON (validated by the caller).
    * Async so the persona engine (C3) can run several passes concurrently. */
   invoke(request: ReviewRequest): Promise<ReviewerInvocation>;
-}
-
-const SCHEMA_PATH = join(dirname(fileURLToPath(import.meta.url)), "review.schema.json");
-
-function schemaObject(): Record<string, unknown> {
-  return JSON.parse(readFileSync(SCHEMA_PATH, "utf8"));
 }
 
 const MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
@@ -332,8 +328,8 @@ export async function rangeDiffs(cwd: string, ranges: string[]): Promise<RangeDi
 }
 
 /** Reviewers without native schema enforcement get the schema in the prompt. */
-export function promptWithSchema(prompt: string): string {
-  return `${prompt}\nReturn ONLY a JSON object conforming to this JSON Schema - no prose, no markdown fences:\n${JSON.stringify(schemaObject())}`;
+export function promptWithSchema(prompt: string, required?: readonly RequiredReviewObligation[]): string {
+  return `${prompt}\nReturn ONLY a JSON object conforming to this JSON Schema - no prose, no markdown fences:\n${JSON.stringify(reviewSchema(required))}`;
 }
 
 // --- adapters ----------------------------------------------------------------------
@@ -435,7 +431,7 @@ const codex: Reviewer = {
     const directory = mkdtempSync(join(tmpdir(), "loops-review-"));
     try {
       const schemaPath = join(directory, "schema.json");
-      writeFileSync(schemaPath, `${JSON.stringify(schemaObject())}\n`);
+      writeFileSync(schemaPath, `${JSON.stringify(reviewSchema(request.requiredObligations))}\n`);
       const outputPath = join(directory, "result.json");
       const args = buildCodexArgs({
         model: request.model,
@@ -486,7 +482,7 @@ const claude: Reviewer = {
   async invoke(request) {
     // claude enforces the schema, but its validator can't resolve the $schema draft
     // ref, so strip it; the returned parsed object is in `structured_output`.
-    const schema = { ...schemaObject() };
+    const schema = { ...reviewSchema(request.requiredObligations) };
     delete schema.$schema;
     const args = buildClaudeArgs({
       model: request.model,
@@ -513,7 +509,7 @@ const cursor: Reviewer = {
       ...(request.model ? ["--model", request.model] : []),
       "--output-format",
       "json",
-      promptWithSchema(request.prompt),
+      promptWithSchema(request.prompt, request.requiredObligations),
     ];
     return parseCursorOutput(await runCaptured(resolveBin(cursor), args, request.cwd, "cursor-agent"));
   },
@@ -556,7 +552,7 @@ const grok: Reviewer = {
       writeFileSync(promptPath, request.prompt);
       const args = buildGrokArgs({
         promptPath,
-        schema: schemaObject(),
+        schema: reviewSchema(request.requiredObligations),
         model: request.model,
         effort: request.effort,
       });
@@ -634,7 +630,7 @@ export function openCodeReviewEnv(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 /** Contributor input is fully prepared from frozen public blobs before launch.
  * Never load the normal working directory, extra user config or other profiles. */
 export async function invokePublicOpenCode(request: ReviewRequest, diffs: RangeDiff[], env: NodeJS.ProcessEnv): Promise<ReviewerInvocation> {
-  const prompt = promptWithSchema(promptWithRangeDiffs(request.prompt, diffs));
+  const prompt = promptWithSchema(promptWithRangeDiffs(request.prompt, diffs), request.requiredObligations);
   return parseOpenCodeEvents(await runCaptured(resolveBin(opencode), buildOpenCodeArgs(request),
     request.cwd, "opencode", prompt, openCodeReviewEnv(env)));
 }
@@ -648,7 +644,7 @@ const opencode: Reviewer = {
     // permission config is passed per invocation, never written to the user's config.
     const args = buildOpenCodeArgs({model: request.model, effort: request.effort});
     const env = openCodeReviewEnv(process.env);
-    const prompt = promptWithSchema(promptWithRangeDiffs(request.prompt, await rangeDiffs(request.cwd, request.ranges ?? [])));
+    const prompt = promptWithSchema(promptWithRangeDiffs(request.prompt, await rangeDiffs(request.cwd, request.ranges ?? [])), request.requiredObligations);
     return parseOpenCodeEvents(await runCaptured(resolveBin(opencode), args, request.cwd, "opencode", prompt, env));
   },
 };
@@ -711,7 +707,7 @@ const kiro: Reviewer = {
     const args = buildKiroArgs({model: request.model, effort: request.effort});
     let stdout: string;
     try {
-      const prompt = promptWithSchema(promptWithRangeDiffs(request.prompt, await rangeDiffs(request.cwd, request.ranges ?? [])));
+      const prompt = promptWithSchema(promptWithRangeDiffs(request.prompt, await rangeDiffs(request.cwd, request.ranges ?? [])), request.requiredObligations);
       stdout = await runCaptured(resolveBin(kiro), args, request.cwd, "kiro-cli", prompt);
     } catch (error) {
       // Exit 4 is kiro-cli's "agent unavailable": the reviewer agent was never seeded.
@@ -727,7 +723,7 @@ const kiro: Reviewer = {
 const antigravity: Reviewer = {
   id: "antigravity", binEnv: "AGY_BIN", defaultBin: "agy",
   needsEvidence: true, resolveEffort: neonEffort,
-  invoke: request => runNeon(resolveBin(antigravity), request, schemaObject()),
+  invoke: request => runNeon(resolveBin(antigravity), request, reviewSchema(request.requiredObligations)),
 };
 
 const REVIEWERS: Record<ReviewerId, Reviewer> = { codex, claude, cursor, grok, opencode, kiro, antigravity };

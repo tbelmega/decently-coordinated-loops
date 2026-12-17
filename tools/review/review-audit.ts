@@ -1,3 +1,4 @@
+import {validStatusesByType} from "./review-schema.ts";
 import type {ReviewPersonaName} from "../config.ts";
 import {
   isFindingCausality,
@@ -166,11 +167,6 @@ export interface RequiredReviewObligation {
   findingId: string;
   type: ReviewObligationType;
 }
-
-const validStatusesByType: Record<ReviewObligationType, readonly ReviewObligationResult["status"][]> = {
-  remediation: ["fixed", "incomplete", "regressed"],
-  documentation: ["documented", "incomplete", "regressed"],
-};
 
 function parseObligation(input: unknown, index: number): ReviewObligationResult {
   const path = `obligations[${index}]`;

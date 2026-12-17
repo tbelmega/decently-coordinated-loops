@@ -1,3 +1,5 @@
+import {promptWithSchema} from "./reviewers.ts";
+import type {RequiredReviewObligation} from "./review-audit.ts";
 import {describe, expect, test} from "bun:test";
 import {readFileSync} from "node:fs";
 import {dirname, join} from "node:path";
@@ -40,5 +42,29 @@ describe("review.schema.json", () => {
         additionalProperties: false,
       });
     }
+  });
+});
+
+describe("reviewer obligation choices", () => {
+  const fix = {findingId: "R1-F1", type: "remediation"} as const;
+  const limitation = {findingId: "R1-F2", type: "documentation"} as const;
+
+  function items(required: RequiredReviewObligation[]) {
+    const text = promptWithSchema("Review", required);
+    return JSON.parse(text.slice(text.lastIndexOf("\n") + 1)).properties.obligations.items;
+  }
+
+  test("only offers the matching terminal status even when the fix edits documentation", () => {
+    expect(items([fix]).properties.status.enum).toEqual(["fixed", "incomplete", "regressed"]);
+    expect(items([limitation]).properties.status.enum).toEqual(["documented", "incomplete", "regressed"]);
+  });
+
+  test("binds each mixed group to its own ids and keeps other passes unchanged", () => {
+    const other = {...fix, findingId: "R1-F3"};
+    const mixed = items([fix, limitation, other]);
+    expect(mixed.anyOf).toEqual([items([fix, other]), items([limitation])]);
+    expect(mixed.anyOf[0].properties.findingId.enum).toEqual(["R1-F1", "R1-F3"]);
+    expect(mixed.anyOf[1].properties.findingId.enum).toEqual(["R1-F2"]);
+    expect(items([]).properties.status.enum).toEqual(["fixed", "documented", "incomplete", "regressed"]);
   });
 });

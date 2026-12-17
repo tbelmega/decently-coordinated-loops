@@ -143,7 +143,7 @@ export function reviewPrompt(input: ReviewPromptInput): string {
       : []),
     ...(input.classifyObligations && input.obligations.some((obligation) => obligation.type === "remediation")
       ? [
-          "Accepted findings are remediation obligations. This pass must classify every remediation obligation as fixed, incomplete, or regressed with concrete evidence; each incomplete or regressed obligation must remain an actionable finding whose obligationId names it. When one defect produced several obligations, one finding may answer them all by listing every id in obligationIds - do not leave a sibling unnamed, and do not invent a separate finding per id.",
+          "Accepted findings are remediation obligations. A completed fix to documentation is fixed. Reserve documented for obligations whose type is documentation. This pass must classify every remediation obligation as fixed, incomplete, or regressed with concrete evidence; each incomplete or regressed obligation must remain an actionable finding whose obligationId names it. When one defect produced several obligations, one finding may answer them all by listing every id in obligationIds - do not leave a sibling unnamed, and do not invent a separate finding per id.",
         ]
       : []),
     ...(input.classifyObligations && input.obligations.some((obligation) => obligation.type === "documentation")

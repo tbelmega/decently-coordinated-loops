@@ -128,7 +128,8 @@ export function preparePublicReview(
     const cleanup = root;
     return async () => {
       try {
-        return await invokePublicOpenCode({cwd: workspace, prompt: view.prompt, model, effort}, view.diffs, env);
+        const requiredObligations = input.classifyObligations ? input.obligations : [];
+        return await invokePublicOpenCode({cwd: workspace, prompt: view.prompt, model, effort, requiredObligations}, view.diffs, env);
       } finally {
         rmSync(cleanup, {recursive: true, force: true});
       }

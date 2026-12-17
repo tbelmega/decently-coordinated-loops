@@ -1572,7 +1572,10 @@ async function startReview(options: StartOptions): Promise<void> {
                 return [{revision: round.headSha, path: finding.file, required}];
               })),
             ) : undefined;
-        const invocation = await invokePass(planned, {prompt, cwd: repository, ranges, evidence}, model => {
+        const requiredObligations = classify
+          ? obligations.map(({findingId, type}) => ({findingId, type}))
+          : [];
+        const invocation = await invokePass(planned, {prompt, cwd: repository, ranges, evidence, requiredObligations}, model => {
           if (!options.dataRepo || shadowPlanned.includes(planned)) return undefined;
           const config = loadConfig(options.dataRepo);
           const roots = reviewedRoots(process.env.HOME ?? homedir());
@@ -1588,7 +1591,7 @@ async function startReview(options: StartOptions): Promise<void> {
           if (saved && !saved.projects.includes(project)) return undefined;
           const effort = saved ? saved.effort : planned.effort;
           return preparePublicReview(repository, entry.integrationBranch ?? config.integrationBranch, promptInput, ranges, model, effort);
-        }, () => ({cwd: repository, ranges, prompt: reviewPrompt({...promptInput, evidenceOnly: false})}));
+        }, () => ({cwd: repository, ranges, requiredObligations, prompt: reviewPrompt({...promptInput, evidenceOnly: false})}));
         const stats: ReviewPassStats = {
           elapsedMs: Date.now() - passStarted,
           ...(invocation.tokens ? {tokens: invocation.tokens} : {}),
@@ -1599,9 +1602,7 @@ async function startReview(options: StartOptions): Promise<void> {
           invocation.review,
           planned.pass,
           passManifest,
-          classify
-            ? obligations.map((obligation) => ({findingId: obligation.findingId, type: obligation.type}))
-            : [],
+          requiredObligations,
           {fileCoverage},
         );
         return {result, stats};
