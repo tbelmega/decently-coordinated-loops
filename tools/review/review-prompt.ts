@@ -53,7 +53,7 @@ export interface ReviewPromptInput {
   /** Other passes of this round prove the full manifest; this one reports coverage of
    * the hunks it inspected instead of every manifest hunk. */
   coverageAsReported?: boolean;
-  evidenceOnly?: boolean;
+  worktreeReview?: boolean;
 }
 
 /** The four priority definitions, load-bearing for the severity floor, terminal
@@ -133,9 +133,7 @@ export function reviewPrompt(input: ReviewPromptInput): string {
       : ["Return an empty notes array; the notes channel is not in use for this round."]),
     "Report every actionable correctness, security, data-loss, concurrency, compatibility, accessibility, or material maintainability defect; omit style preferences.",
     "Classify each finding origin as original, remediation, base-delta, or unknown.",
-    input.evidenceOnly
-      ? "Classify each finding causality as introduced, worsened, unmet-obligation, pre-existing, or unknown. Use only supplied evidence for every part of the persona, including caller and contract analysis. Treat pre-existing findings as context. A regression caused by remediation is introduced or worsened. If any required source or exploration is missing, report complete=false."
-      : "Classify each finding causality as introduced, worsened, unmet-obligation, pre-existing, or unknown. Inspect the base, diff, and relevant surrounding code already needed for this review. Pre-existing findings are contextual observations, not directions to expand the current workstream. A remediation-created regression is introduced or worsened even when related production debt already exists. Do not begin a separate reproduction effort, root-cause project, or base checkout merely to prove that an unrelated observation is pre-existing.",
+    "Classify each finding causality as introduced, worsened, unmet-obligation, pre-existing, or unknown. Inspect the base, diff, and relevant surrounding code already needed for this review. Pre-existing findings are contextual observations, not directions to expand the current workstream. A remediation-created regression is introduced or worsened even when related production debt already exists. Do not begin a separate reproduction effort, root-cause project, or base checkout merely to prove that an unrelated observation is pre-existing.",
     ...(!input.classifyObligations && input.obligations.length > 0
       ? [
           "Obligations are shown for context only in this pass. Do not classify them here - return an empty obligations array; a designated pass records the classifications.",
@@ -155,7 +153,7 @@ export function reviewPrompt(input: ReviewPromptInput): string {
       (artifact) => `DOCUMENTATION_ARTIFACT ${artifact.findingId} (${artifact.path}):\n${artifact.content}`,
     ),
     ...(metadataPaths.length > 0
-      ? [`These paths are landing metadata excluded from terminal code coverage: ${metadataPaths.join(", ")}. ${input.evidenceOnly ? "Use their supplied contents" : "Inspect them"} only for contradictions that affect the reviewed behavior.`]
+      ? [`These paths are landing metadata excluded from terminal code coverage: ${metadataPaths.join(", ")}. Inspect them only for contradictions that affect the reviewed behavior.`]
       : []),
     // Enforcement of the no-spec-reference rule, emitted only when the range can
     // violate it: specs are dated change records the owner may archive or supersede,
@@ -194,9 +192,10 @@ export function reviewPrompt(input: ReviewPromptInput): string {
           "The previous round rejected one or more P0/P1 findings; their reasons are among the prior notes above. Treat each such rejection as a claim under test: refute it with factual evidence if it is wrong, or let it stand silently if it holds. Do not re-raise the finding unchanged without engaging the rejection reason.",
         ]
       : []),
-    input.evidenceOnly
-      ? "For additional context use read_file only on exact indexed locations. Cite original repository paths, never mount locations. Finish with structured completion. Ignore .reviews because it is review evidence."
-      : "Do not edit files, commit, push, fetch, or use the network. Ignore .reviews because it is review evidence.",
+    "Do not edit files, commit, push, fetch, or use the network. Ignore .reviews because it is review evidence.",
+    ...(input.worktreeReview ? [
+      "Conduct a read-only review in the current worktree. Use only inspection commands without side effects. Do not stage changes, run builds or tests, or modify Git state. Run git diff --no-ext-diff --no-textconv for the committed ranges. Inspect relevant callers and contracts. The committed ranges are authoritative. Report complete=false if required evidence is missing.",
+    ] : []),
     "Return only the requested structured result. An empty findings array means this pass found no actionable finding.",
   ].join("\n\n");
 }

@@ -26,7 +26,7 @@ test("exact Neon model supplies the only effort control", () => {
   expect(() => plan("neon")).toThrow(/model/);
 });
 
-test("indexed evidence binds unchanged callers to read-only committed bytes and rejects unverified reads", async () => {
+test("worktree review reads unchanged callers directly and retains committed change evidence", async () => {
   const cwd = mkdtempSync(join(tmpdir(), "evidence-"));
   const git = (...args: string[]) => execFileSync("git", args, {cwd, encoding: "utf8"}).trim();
   git("init", "-q");
@@ -99,21 +99,15 @@ test("indexed evidence binds unchanged callers to read-only committed bytes and 
   const prepare = () => codeEvidence(cwd, [range], manifest, []);
   const evidence = prepare();
   expect(JSON.parse(evidence.text)).not.toHaveProperty("search");
-  expect(evidence.text).toContain("computeTotal");
-  expect(evidence.text).toContain("fromOptions");
-  expect(evidence.text).toContain("message");
+  expect(evidence.text).toContain(range);
+  expect(evidence.text).not.toContain("computeTotal");
+  expect(evidence.tracked.has("other.ts")).toBe(true);
+  expect(evidence.tracked.has("link")).toBe(false);
   expect(evidence.text).not.toContain("worker.run(42)");
   expect(evidence.text).not.toContain("// caller");
   expect(evidence.paths).not.toContain("noise.ts");
-  const file = evidence.files.find((entry) => entry.path === "other.ts")!;
-  expect(file.revisions).toEqual([baseSha, headSha]);
-  expect(file.content).toBe("computeTotal(); // caller\n");
-  expect(evidence.files.find((entry) => entry.path === "worker.ts")?.content).toBe("worker.run(42)");
-  expect(evidence.files.some((entry) => entry.path === "link" || entry.path === "CLAUDE.md")).toBe(false);
-  expect(evidence.paths).not.toContain("other.ts");
-  // Change the host checkout again between preparation and launch.
-  unlinkSync(join(cwd, "other.ts"));
-  symlinkSync("AGENTS.md", join(cwd, "other.ts"));
+  expect(evidence.text).not.toContain("other.ts");
+  writeFileSync(join(cwd, "other.ts"), "computeTotal(); // caller\n");
   const request = {cwd, model: neon, ranges: [range], evidence, prompt: "PRIVATE"};
   const success = await runNeon(fakeAgy("read"), request, {});
   expect(success.review).toMatchObject({coverage: {callsites: ["other.ts"]}});
@@ -121,17 +115,13 @@ test("indexed evidence binds unchanged callers to read-only committed bytes and 
     coverage: {callsites: ["other.ts:1"]},
   });
   for (const mode of [
-    "unread",
-    "missing-hook",
+    "denied-command",
+    "denied",
+    "tool-error",
+    "result-drift",
+    "incomplete",
+    "outside",
     "missing-result",
-    "wrong-path",
-    "alias",
-    "escape",
-    "arguments",
-    "write",
-    "network",
-    "duplicate-read",
-    "partial-read",
   ]) {
     await expect(runNeon(fakeAgy(mode), request, {})).rejects.toThrow(/Antigravity/);
   }
@@ -263,26 +253,31 @@ test("review text cannot misclassify protocol errors or incomplete evidence", as
   }
 });
 
-test("oversized indexes fail before launch without silently dropping paths", () => {
+test("large unchanged trees never enter the review prompt", async () => {
   const cwd = mkdtempSync(join(tmpdir(), "index-size-"));
   const git = (args: string[], input?: string) => execFileSync("git", args, {cwd, encoding: "utf8", input}).trim();
   git(["init", "-q"]);
   const blob = git(["hash-object", "-w", "--stdin"], "duplicate\n");
+  const large = git(["hash-object", "-w", "--stdin"], "large".repeat(500000));
   const tree = (size: number) =>
     git(
       ["mktree"],
-      Array.from({length: size}, (_, index) => "100644 blob " + blob + "\tentry-" + index + "\n").join(""),
+      Array.from({length: size}, (_, index) => "100644 blob " + (index === 2048 ? large : blob) + "\tentry-" + index + "\n").join(""),
     );
-  const baseSha = tree(0),
+  const baseSha = tree(2048),
     headSha = tree(2049);
   const manifest = buildReviewManifest({
     baseSha,
     headSha,
-    diffText: "",
+    diffText: "diff --git a/entry-2048 b/entry-2048\nnew file mode 100644\n--- /dev/null\n+++ b/entry-2048\n@@ -0,0 +1 @@\n+large",
     metadataPaths: [],
     instructionFiles: [],
     contextReferences: [],
     patchIds: [],
   });
-  expect(() => codeEvidence(cwd, [baseSha + ".." + headSha], manifest, [])).toThrow(/index exceeds/);
+  const ranges = [baseSha + ".." + headSha];
+  const evidence = codeEvidence(cwd, ranges, manifest, []);
+  expect(evidence.tracked.has("entry-2048")).toBe(true);
+  expect(evidence.text).not.toContain("entry-1000");
+  expect((await runNeon(fakeAgy(), {cwd, prompt: "Review", model: neon, ranges, evidence}, {})).review).toBeTruthy();
 });

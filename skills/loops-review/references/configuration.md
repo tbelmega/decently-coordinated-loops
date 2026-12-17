@@ -13,20 +13,20 @@ Use the exact ID from `agy models`. Supported suffixes are `low`, `medium`, `hig
 and `xhigh`. Omit `--effort` or match the suffix. Use an absolute `AGY_BIN` to
 override the CLI on PATH. This needs no T3 provider, setup or automatic fallback.
 
-Each pass runs a synthetic denied completion before sending any review content.
-Drafts are tool-free. Code review requires Linux, working user namespaces,
-`/usr/bin/bwrap` and enough open file descriptors for the snapshot. Each persona
-gets the frozen changes, instructions and an index of committed text files.
-It can read exact indexed locations on a private read-only mount. The checkout
-and real home stay outside that mount. The trusted CLI retains provider network
-access and can use the session bus for login. Model tools cannot use either.
-The index allows up to 2048 path and blob pairs and 128 MiB of Git batch output.
-The encoded request and cumulative reads each have a 2 MiB limit. Unsupported
-required files, incomplete exploration, unverified reads and disallowed tool
-calls fail the attempt. Each review invocation
-has five minutes, with separate limits of 30 seconds for model discovery and
-60 seconds for the denial probe. Check login, model availability and CLI hook
-support before retrying. No failed attempt consumes a completed round.
+Code review runs in the current worktree using the local CLI profile and
+`--sandbox`. Use it only in trusted checkouts. The prompt requests read-only
+inspection of the committed Git ranges. The CLI can still write files and
+read local configuration. DCL rejects a changed HEAD or dirty worktree after
+the pass, excluding ignored files and `.reviews/`. These checks cannot detect
+writes outside the repository or edits reverted before the check. Inspect any
+unexpected changes before retrying. Caller citations are checked against
+known paths, not proof that the reviewer read every file.
+
+Drafts stay tool-free in a private home. A synthetic denied completion checks
+the hook before sending draft content. The encoded request limit is 2 MiB.
+Each invocation has five minutes, with separate limits of 30 seconds for model
+discovery and 60 seconds for the draft denial probe. Incomplete results and
+denied actions fail the attempt. No failed attempt consumes a completed round.
 
 A code retry keeps the saved pass selections. A failed explicit draft pin survives
 only for the same round and identical draft and intent. Supply a new reviewer and
@@ -130,7 +130,7 @@ configured Claude fallback and records `login_unavailable`. This does not grant
 fallback to pinned reviewers or to a Claude login failure. Generic rate limits
 do not authorize that switch.
 Separately, on macOS, an unpinned Antigravity selection uses its configured Claude fallback because
-the Neon sandbox requires Linux; switch evidence records `unsupported_platform`. Generic throttling, invalid output and coverage failures still fail.
+the Neon adapter requires Linux; switch evidence records `unsupported_platform`. Generic throttling, invalid output and coverage failures still fail.
 One switch per affected pass keeps the same inputs and round. A fallback failure ends the
 attempt. Evidence names both selections. A code retry keeps the last attempted tuple and
 any unspent saved eligibility. A fresh logical round resolves the configured primary again.

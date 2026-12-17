@@ -7,7 +7,7 @@
 // CLIs (Kiro's stream-json shape is the exception, taken from the ACP spec); the seams
 // that differ are: how the schema is supplied (file vs inline vs prompt-embedded), where
 // the result lands (a file vs a stdout envelope vs an event stream), and how read-only is
-// enforced (OS sandbox vs plan mode vs a permission config vs a restricted agent).
+// requested or enforced (prompt, sandbox, plan mode, permission config or restricted agent).
 import {neonEffort, runNeon} from "./antigravity.ts";
 import type {PreparedEvidence} from "./neon-evidence.ts";
 import { spawn } from "node:child_process";
@@ -105,7 +105,7 @@ export class AntigravityLoginUnavailable extends Error {
 }
 
 export class UnsupportedReviewPlatform extends Error {
-  constructor() { super("Antigravity isolation is unsupported on macOS"); }
+  constructor() { super("Antigravity review is unsupported on macOS"); }
 }
 
 export class SubscriptionExhausted extends Error {

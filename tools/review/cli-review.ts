@@ -1552,8 +1552,8 @@ async function startReview(options: StartOptions): Promise<void> {
           ...(usingPersonas ? {personaBriefs: true} : {}),
           ...(fileCoverage === "reported" ? {coverageAsReported: true} : {}),
         };
-        const evidenceOnly = getReviewer(planned.reviewer).needsEvidence;
-        const prompt = reviewPrompt({...promptInput, evidenceOnly});
+        const needsEvidence = getReviewer(planned.reviewer).needsEvidence;
+        const prompt = reviewPrompt({...promptInput, worktreeReview: needsEvidence});
         dumpReviewPrompt(options.item, pendingEpoch, pendingLogicalRound, planned.pass, prompt);
         const passStarted = Date.now();
         const ranges = [
@@ -1561,7 +1561,7 @@ async function startReview(options: StartOptions): Promise<void> {
           ...(remediationRange ? [`${remediationRange.baseSha}..${remediationRange.headSha}`] : []),
           ...(baseDeltaRange ? [`${baseDeltaRange.baseSha}..${baseDeltaRange.headSha}`] : []),
         ];
-        const evidence = evidenceOnly
+        const evidence = needsEvidence
           ? codeEvidence(
               repository, ranges, passManifest,
               obligations.flatMap(obligation => obligation.doc ? [obligation.doc] : []),
@@ -1591,13 +1591,15 @@ async function startReview(options: StartOptions): Promise<void> {
           if (saved && !saved.projects.includes(project)) return undefined;
           const effort = saved ? saved.effort : planned.effort;
           return preparePublicReview(repository, entry.integrationBranch ?? config.integrationBranch, promptInput, ranges, model, effort);
-        }, () => ({cwd: repository, ranges, requiredObligations, prompt: reviewPrompt({...promptInput, evidenceOnly: false})}));
+        }, () => ({cwd: repository, ranges, requiredObligations, prompt: reviewPrompt(promptInput)}));
         const stats: ReviewPassStats = {
           elapsedMs: Date.now() - passStarted,
           ...(invocation.tokens ? {tokens: invocation.tokens} : {}),
         };
         const headAfterPass = git(["-C", repository, "rev-parse", "--verify", "HEAD^{commit}"]);
         if (headAfterPass !== headSha) throw new Error("HEAD changed during review; result is invalid");
+        if (needsEvidence && dirtyOutsideReviewEvidence(repository))
+          throw new Error("Working tree changed during review; result is invalid");
         const result = parseReviewPass(
           invocation.review,
           planned.pass,

@@ -4626,6 +4626,17 @@ describe("Contributor routing", () => {
   });
 });
 
+test("a worktree edit invalidates the Neon pass before it reaches the ledger", () => {
+  const {repository} = createReviewRepository();
+  const data = mkdtempSync(join(tmpdir(), "review-data-"));
+  writeFileSync(join(data, "loops.json"), JSON.stringify({review: {reviewer: "codex"}}));
+  const result = runStart(repository, data, "manual", "master", {AGY_BIN: fakeAgy("dirty")}, pin);
+  expect(result.status).toBe(1);
+  expect(result.stderr).toContain("Working tree changed during review");
+  expect(readFileSync(join(repository, "unexpected.txt"), "utf8")).toBe("unexpected");
+  expect(runStatus(repository, "manual").stdout).toContain("REVIEW_STATUS=blocked");
+});
+
 test("explicit Neon retry reviews each occurrence and earns status only with complete evidence", () => {
   const {repository} = createReviewRepository();
   const data = mkdtempSync(join(tmpdir(), "review-data-"));

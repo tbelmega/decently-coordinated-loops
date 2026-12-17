@@ -295,14 +295,14 @@ describe("rejection refutation (C4)", () => {
   });
 });
 
-test("indexed personas use supplied metadata and report gaps after bounded reads", () => {
+test("worktree personas inspect committed ranges and report gaps", () => {
   const text = reviewPrompt({
     pass: "integration", manifest, contextDocuments: [], priorNotes: [], obligations: [],
-    classifyObligations: false, evidenceOnly: true,
+    classifyObligations: false, worktreeReview: true,
   });
-  expect(text).not.toMatch(/Inspect the base|Inspect them only|fetch|base checkout/);
-  expect(text).toContain("supplied evidence");
-  expect(text).toContain("read_file");
+  expect(text).toContain("Do not edit files");
+  expect(text).toContain("Inspect the base");
+  expect(text).toContain("read-only");
   expect(text).not.toContain("Use structured completion only");
   expect(text).toContain("complete=false");
   expect(text).toContain("docs/release-state.md");

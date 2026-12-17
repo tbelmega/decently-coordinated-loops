@@ -2,7 +2,6 @@ import {spawnSync} from "node:child_process";
 import {realpathSync} from "node:fs";
 import {createHash} from "node:crypto";
 import type {ReviewContextDocument} from "./review-prompt.ts";
-import {isUtf8} from "node:buffer";
 import {relative, resolve} from "node:path";
 import type {ReviewManifest} from "./review-manifest.ts";
 
@@ -12,67 +11,11 @@ export type PreparedEvidence =
       readonly kind: "code";
       readonly paths: readonly string[];
       readonly text: string;
-      readonly files: readonly IndexedFile[];
+      readonly tracked: ReadonlySet<string>;
     };
 
 const limit = 2 ** 21;
 const decode = new TextDecoder("utf-8", {fatal: true, ignoreBOM: true});
-
-export interface IndexedFile {
-  readonly path: string;
-  readonly revisions: readonly string[];
-  readonly location: string;
-  readonly content: string;
-}
-
-// Paths from the repository are labels only. Flat, generated names prevent
-// checkout metadata, instructions and plugins from becoming active files.
-function indexTrees(cwd: string, trees: Map<string, Map<string, string>>) {
-  const entries = new Map<string, {id: string; path: string; revisions: string[]}>();
-  for (const [revision, tree] of trees)
-    for (const [path, id] of tree) {
-      if (
-        /[\\\x00-\x1f\x7f]/.test(path) ||
-        path.split("/").some((part) => !part || [".", "..", ".git"].includes(part.toLowerCase()))
-      ) {
-        throw new Error("Antigravity ambiguous indexed path");
-      }
-      const key = id + ":" + path;
-      const entry = entries.get(key) ?? {id, path, revisions: []};
-      entry.revisions.push(revision);
-      entries.set(key, entry);
-      // Each file consumes three of bubblewrap's 9000 arguments. Reserve space for CLI flags.
-      if (entries.size > 2048) throw new Error("Antigravity index exceeds 2048 entries");
-    }
-  const files: IndexedFile[] = [];
-  const unavailable: {path: string; revisions: string[]}[] = [];
-  if (!entries.size) return {files, unavailable};
-  const result = spawnSync("git", ["--no-replace-objects", "cat-file", "--batch"], {
-    cwd,
-    input: [...entries.values()].map((entry) => entry.id + "\n").join(""),
-    timeout: 30000,
-    maxBuffer: 128 * 1024 * 1024,
-  });
-  if (result.error || result.status !== 0) throw new Error("Antigravity unreadable or oversized snapshot");
-  const data = result.stdout;
-  let offset = 0;
-  for (const {id, path, revisions} of entries.values()) {
-    const end = data.indexOf(10, offset);
-    const [hash, type, size] = data.toString("ascii", offset, end).split(" ");
-    offset = end + 1;
-    const bytes = data.subarray(offset, offset + Number(size));
-    offset += bytes.length;
-    if (end < 0 || hash !== id || type !== "blob" || bytes.length !== Number(size) || data[offset++] !== 10)
-      throw new Error("Antigravity missing or truncated snapshot");
-    if (bytes.includes(0) || !isUtf8(bytes)) {
-      unavailable.push({path, revisions});
-      continue;
-    }
-    files.push({path, revisions, location: "/work/files/" + files.length + ".txt", content: decode.decode(bytes)});
-  }
-  if (offset !== data.length) throw new Error("Antigravity ambiguous snapshot");
-  return {files, unavailable};
-}
 
 export function codeEvidence(
   cwd: string,
@@ -125,7 +68,7 @@ export function codeEvidence(
     trees.set(revision, tree);
   }
   const sources = new Map<string, {revisions: string[]; path: string; text: string}>();
-  const {files, unavailable} = indexTrees(cwd, trees);
+
   let bytes = 0;
   function count(text: string) {
     bytes += Buffer.byteLength(text);
@@ -176,25 +119,9 @@ export function codeEvidence(
       contextDigests.set(name, reference.digest);
     }
   });
-  const changes = ranges.map((range) => {
-    const [base, head] = range.split("..");
-    const args = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "-M"];
-    const diff = git([...args, range, "--"]);
-    count(diff);
-    const fields = git([...args, "--name-status", "-z", range, "--"]).split("\0");
-    const files = [];
-    for (let i = 0; i < fields.length - 1;) {
-      const status = fields[i++];
-      if (!/^(A|M|D|R\d+)$/.test(status)) throw new Error("Antigravity unsupported Git change");
-      const path = fields[i++];
-      const before = status === "A" ? null : path;
-      const after = status === "D" ? null : status.startsWith("R") ? fields[i++] : path;
-      files.push({status, before, after});
-      if (before) include(base, before);
-      if (after) include(head, after);
-    }
-    return {range, files, diff};
-  });
+  // Let the reviewer inspect changes with Git. Inlining even just the changed
+  // blobs can exhaust the request budget before the first tool call.
+  const changedPaths = new Set<string>();
   for (const path of manifest.instructionFiles) include(manifest.headSha, path);
   for (const path of new Set([
     ...required,
@@ -203,7 +130,7 @@ export function codeEvidence(
   ])) {
     const matches = revisions.filter((rev) => trees.get(rev)!.has(path));
     if (!matches.length) throw new Error("Antigravity missing required evidence: " + path);
-    for (const revision of matches) include(revision, path);
+    changedPaths.add(path);
   }
   // A prior finding can refer to a file introduced and then removed before
   // the current range ends. Keep the original blob with an explicit label.
@@ -212,7 +139,10 @@ export function codeEvidence(
     const contextDigest = contextDigests.get(path);
     if (required && !available.length && !contextDigest)
       throw new Error("Antigravity missing prior finding evidence: " + path);
-    for (const ref of available) include(ref, path);
+    for (const ref of available) {
+      if (!revisions.includes(ref)) include(ref, path);
+      changedPaths.add(path);
+    }
     return {
       revision,
       path,
@@ -221,14 +151,13 @@ export function codeEvidence(
       ...(!available.includes(revision) ? {unavailable: true} : {}),
     };
   });
-  const paths = [...new Set([...contextDigests.keys(), ...[...sources.values()].map((source) => source.path)])];
+  const paths = [...new Set([...contextDigests.keys(), ...changedPaths, ...[...sources.values()].map((source) => source.path)])];
   const text = JSON.stringify({
-    changes,
+    ranges,
     historical,
-    index: files.map(({path, location, revisions}) => ({path, location, revisions})),
-    unavailable,
     sources: [...sources.values()],
   });
-  if (Buffer.byteLength(text) > limit) throw new Error("Antigravity index and evidence exceed input limit");
-  return {kind: "code", paths, text, files};
+  if (Buffer.byteLength(text) > limit) throw new Error("Antigravity evidence exceeds input limit");
+  // Validate repository citations locally. Unchanged files are read on demand.
+  return {kind: "code", paths, text, tracked: new Set(trees.get(manifest.headSha)!.keys())};
 }
