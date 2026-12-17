@@ -4,13 +4,17 @@ export interface OpenCodeTarget {
   model: string;
   effort?: string;
 }
-export interface QuotaFallback extends OpenCodeTarget {
+export interface QuotaFallback {
+  reviewer: "opencode" | "claude";
+  model: string;
+  effort?: string;
+  personas?: Record<string, {model: string; effort?: string}>;
   contributor?: OpenCodeTarget & {projects: string[]};
 }
 export interface QuotaEvidence {
   onQuotaExhausted?: QuotaFallback;
   switchedFrom?: {
-    reviewer: "claude";
+    reviewer: "claude" | "antigravity";
     model?: string;
     effort?: string;
     reason: "usage_limit_reached";
@@ -42,6 +46,27 @@ export function parseQuota(value: unknown, path: string): QuotaFallback {
     }
     return {reviewer: "opencode", model: input.model, ...(input.effort ? {effort: input.effort} : {})};
   }
+  if (object(value) && value.reviewer === "claude") {
+    const tuple = (entry: unknown): {model: string; effort?: string} => {
+      if (!object(entry) || Object.keys(entry).some(k => !["model", "effort"].includes(k)) ||
+          typeof entry.model !== "string" || !entry.model.trim() ||
+          (entry.effort !== undefined && (typeof entry.effort !== "string" || !entry.effort.trim())))
+        throw new Error(`${path}: invalid Claude fallback tuple`);
+      return {model: entry.model, ...(entry.effort ? {effort: entry.effort} : {})};
+    };
+    if (Object.keys(value).some(k => !["reviewer", "model", "effort", "personas"].includes(k)))
+      throw new Error(`${path}: invalid Claude fallback`);
+    const result: QuotaFallback = {reviewer: "claude", ...tuple({model: value.model, ...(value.effort !== undefined ? {effort: value.effort} : {})})};
+    if (value.personas !== undefined) {
+      if (!object(value.personas)) throw new Error(`${path}: invalid fallback personas`);
+      result.personas = {};
+      for (const [name, entry] of Object.entries(value.personas)) {
+        if (!["diff", "integration", "adversarial", "confirmation"].includes(name)) throw new Error(`${path}: invalid fallback persona`);
+        result.personas[name] = tuple(entry);
+      }
+    }
+    return result;
+  }
   const fallback: QuotaFallback = target(value, false);
   if (object(value) && value.contributor !== undefined) {
     const candidate = value.contributor;
@@ -62,8 +87,8 @@ export function quotaEvidence(input: Record<string, unknown>): QuotaEvidence {
   if (source !== undefined) {
     if (
       !object(source) ||
-      source.reviewer !== "claude" ||
-      input.reviewer !== "opencode" ||
+      !((source.reviewer === "claude" && input.reviewer === "opencode") ||
+        (source.reviewer === "antigravity" && input.reviewer === "claude" && source.destination === "default")) ||
       source.reason !== "usage_limit_reached" ||
       input.onQuotaExhausted !== undefined ||
       (source.destination !== "public" && source.destination !== "default") ||
@@ -73,7 +98,7 @@ export function quotaEvidence(input: Record<string, unknown>): QuotaEvidence {
       throw new Error("invalid quota switch evidence");
     return {
       switchedFrom: {
-        reviewer: "claude",
+        reviewer: source.reviewer as "claude" | "antigravity",
         reason: source.reason,
         destination: source.destination,
         ...(source.model ? {model: source.model} : {}),
@@ -82,13 +107,13 @@ export function quotaEvidence(input: Record<string, unknown>): QuotaEvidence {
     };
   }
   if (input.onQuotaExhausted === undefined) return {};
-  if (input.reviewer !== "claude") throw new Error("invalid quota eligibility");
+  if (input.reviewer !== "claude" && input.reviewer !== "antigravity") throw new Error("invalid quota eligibility");
   return {onQuotaExhausted: parseQuota(input.onQuotaExhausted, "saved quota fallback")};
 }
 
 export function switchLabel(pass: QuotaEvidence): string {
   const source = pass.switchedFrom;
   return source
-    ? `claude/${source.model ?? "default"}/${source.effort ?? "default"} (${source.reason}, ${source.destination}) -> `
+    ? `${source.reviewer}/${source.model ?? "default"}/${source.effort ?? "default"} (${source.reason}, ${source.destination}) -> `
     : "";
 }

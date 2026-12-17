@@ -122,8 +122,10 @@ Optional on a matched alternative, for both code and draft review:
 
 Replace the example IDs with installed models. The first matching alternative alone can
 authorize a switch. An explicit reviewer, model or effort flag pins the selection. Only a
-Claude first-party subscription error with the structured `usage_limit_reached` code can
-switch a primary pass. Generic throttling, invalid output and coverage failures still fail.
+Claude first-party subscription error with the structured `usage_limit_reached` code, or an
+Antigravity provider diagnostic explicitly reporting usage-limit exhaustion, can switch a primary pass.
+Antigravity alternatives may use a Claude `onQuotaExhausted` tuple with optional `personas`
+model and effort overrides. Generic rate limits do not authorize that switch. Generic throttling, invalid output and coverage failures still fail.
 One switch per affected pass keeps the same inputs and round. A fallback failure ends the
 attempt. Evidence names both selections. A code retry keeps the last attempted tuple and
 any unspent saved eligibility. A fresh logical round resolves the configured primary again.

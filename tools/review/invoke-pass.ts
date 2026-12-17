@@ -20,12 +20,12 @@ export async function invokePass(
     return await getReviewer(pass.reviewer).invoke({...request, model: pass.model, effort: pass.effort});
   } catch (error) {
     const fallback = pass.onQuotaExhausted;
-    if (!(error instanceof SubscriptionExhausted) || pass.reviewer !== "claude" || !fallback) throw error;
+    if (!(error instanceof SubscriptionExhausted) || (pass.reviewer !== "claude" && pass.reviewer !== "antigravity") || !fallback) throw error;
     const candidate = fallback.contributor;
     const prepared = candidate && preparePublic?.(candidate.model);
     const target = prepared && candidate ? candidate : fallback;
     pass.switchedFrom = {
-      reviewer: "claude",
+      reviewer: pass.reviewer,
       model: pass.model,
       effort: pass.effort,
       reason: "usage_limit_reached",

@@ -110,7 +110,7 @@ export function planReviewerPasses(input: {
     const effort = override?.effort ?? input.alternative.effort;
     return {
       pass: template.pass,
-      onQuotaExhausted: input.alternative.onQuotaExhausted,
+      onQuotaExhausted: input.alternative.onQuotaExhausted ? {...input.alternative.onQuotaExhausted, ...input.alternative.onQuotaExhausted.personas?.[template.pass]} : undefined,
       reviewer: override?.reviewer ?? input.alternative.reviewer,
       ...(model ? {model} : {}),
       ...(effort ? {effort} : {}),
@@ -129,7 +129,7 @@ export function planReviewerPasses(input: {
     }
     return {
       pass: pass.pass,
-      ...(reviewer === "claude" && pass.onQuotaExhausted && !Object.values(input.explicit).some(Boolean)
+      ...((reviewer === "claude" || reviewer === "antigravity") && pass.onQuotaExhausted && !Object.values(input.explicit).some(Boolean)
         ? {onQuotaExhausted: pass.onQuotaExhausted} : {}),
       reviewer,
       ...(model ? {model} : {}),

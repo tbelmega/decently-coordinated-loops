@@ -531,7 +531,12 @@ function validateReviewAlternatives(alternatives: unknown, label: string): void 
         throw new Error(`${path}.${key} must be a non-empty string when present`);
       }
     }
-    if (candidate.onQuotaExhausted !== undefined) parseQuota(candidate.onQuotaExhausted, `${path}.onQuotaExhausted`);
+    if (candidate.onQuotaExhausted !== undefined) {
+      const fallback = parseQuota(candidate.onQuotaExhausted, `${path}.onQuotaExhausted`);
+      if ((fallback.reviewer === "claude" && candidate.reviewer !== "antigravity") ||
+          (fallback.reviewer === "opencode" && candidate.reviewer !== "claude"))
+        throw new Error(`${path}: quota fallback must route Antigravity to Claude or Claude to OpenCode`);
+    }
     if (candidate.personas !== undefined) validateReviewAlternativePersonas(candidate.personas, `${path}.personas`);
   }
 }

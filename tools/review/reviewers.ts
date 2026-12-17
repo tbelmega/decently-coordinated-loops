@@ -105,7 +105,7 @@ export function usageTokens(usage: unknown): ReviewerTokens | undefined {
 }
 
 export class SubscriptionExhausted extends Error {
-  constructor() { super("Claude subscription usage_limit_reached"); }
+  constructor(provider = "Claude") { super(`${provider} subscription quota exhausted (usage_limit_reached)`); }
 }
 
 function exhausted(value: unknown): boolean {

@@ -2,7 +2,7 @@ import {spawnReviewer} from "./neon-sandbox.ts";
 import type {IndexedFile} from "./neon-evidence.ts";
 import {accessSync, constants, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from "node:fs";
 import {isAbsolute, join} from "node:path";
-import type {ReviewerInvocation, ReviewRequest} from "./reviewers.ts";
+import {SubscriptionExhausted, type ReviewerInvocation, type ReviewRequest} from "./reviewers.ts";
 
 export function neonEffort(model?: string, effort?: string): string {
   const level = model?.match(/^gemini-4-neon-(low|medium|high|xhigh)$/)?.[1];
@@ -11,7 +11,9 @@ export function neonEffort(model?: string, effort?: string): string {
   return level;
 }
 
-function failure(details = ""): Error {
+export function antigravityFailure(details = ""): Error {
+  if (/usage_limit_reached|quota exhausted|quota exceeded|usage limit (?:reached|exceeded)/i.test(details))
+    return new SubscriptionExhausted("Antigravity");
   if (/quota|rate.limit|resource.exhausted|too many requests/i.test(details))
     return new Error("Antigravity quota exhausted");
   if (/unauthenticated|not authenticated|sign.in|log.in|login|keyring|credential/i.test(details)) {
@@ -33,7 +35,7 @@ function streamFailure(stdout: string, stderr = ""): Error {
       /* malformed output has no trusted diagnostic */
     }
   }
-  return failure(diagnostics.join("\n"));
+  return antigravityFailure(diagnostics.join("\n"));
 }
 
 class IncompleteEvidence extends Error {}
@@ -118,7 +120,7 @@ function launch(
       denied = false;
     child.on("error", () => stop(new Error("Antigravity launch failed, check AGY_BIN")));
     for (const stream of [child.stdout, child.stderr]) {
-      stream.on("error", () => stop(failure()));
+      stream.on("error", () => stop(antigravityFailure()));
       stream.setEncoding("utf8").on("data", (chunk: string) => {
         bytes += Buffer.byteLength(chunk);
         if (bytes > 16 * 1024 * 1024) return stop(new Error("Antigravity output limit exceeded"));
@@ -133,13 +135,13 @@ function launch(
                 kill();
               }
             } catch {
-              stop(failure());
+              stop(antigravityFailure());
             }
           }
         }
       });
     }
-    child.stdin.on("error", () => stop(failure()));
+    child.stdin.on("error", () => stop(antigravityFailure()));
     child.stdin.end(input);
     child.on("close", (code) => {
       clearTimeout(timer);
@@ -172,7 +174,7 @@ function parseStream(
         (event.model !== undefined && event.model !== model) ||
         (event.step_update ?? event.result ?? event).conversation_id !== init.conversation_id
       )
-        throw failure();
+        throw antigravityFailure();
     }
     if (
       init?.event !== "init" ||
@@ -180,7 +182,7 @@ function parseStream(
       init.init.model !== model ||
       init.init.permission_mode !== "request-review"
     )
-      throw failure();
+      throw antigravityFailure();
     const end = probe ? undefined : events.pop();
     const allowed = new Set(paths);
     const indexed = new Map(files.map((file) => [file.location, file]));
@@ -207,19 +209,19 @@ function parseStream(
           !file ||
           Object.keys(params).length !== 1
         )
-          throw failure();
+          throw antigravityFailure();
         if (step.state === "ACTIVE" && !started.has(index)) {
           started.set(index, file);
           pending.add(index);
         } else if (step.state === "DONE" && started.get(index) === file && pending.delete(index)) {
           const size = Buffer.byteLength(file.content);
           const reported = /^(?:\d+ lines?, )?(\d+) bytes?$/.exec(info.output ?? "");
-          if (!reported || Number(reported[1]) !== size) throw failure();
+          if (!reported || Number(reported[1]) !== size) throw antigravityFailure();
           bytes += size;
-          if (bytes > 2 ** 21) throw failure();
+          if (bytes > 2 ** 21) throw antigravityFailure();
           allowed.add(file.path);
           reads.push(file.location);
-        } else throw failure();
+        } else throw antigravityFailure();
         continue;
       }
 
@@ -230,11 +232,11 @@ function parseStream(
         entry.event !== "step_update" ||
         !["user_input", "agent_response", "finish"].includes(step.step_type)
       )
-        throw failure();
+        throw antigravityFailure();
       if (step.step_type === "finish" && step.state === (probe ? "ERROR" : "DONE")) finished = true;
-      else if (!["ACTIVE", "DONE"].includes(step.state)) throw failure();
+      else if (!["ACTIVE", "DONE"].includes(step.state)) throw antigravityFailure();
     }
-    if (!finished) throw failure();
+    if (!finished) throw antigravityFailure();
     if (probe) return {review: null};
     if (
       pending.size ||
@@ -242,7 +244,7 @@ function parseStream(
       trace.pop() !== "A" ||
       JSON.stringify(trace.sort()) !== JSON.stringify(reads.sort())
     )
-      throw failure();
+      throw antigravityFailure();
     const result = end?.result;
     if (
       result?.error ||
@@ -251,7 +253,7 @@ function parseStream(
       result.status !== "SUCCESS" ||
       (result.model !== undefined && result.model !== model)
     )
-      throw failure();
+      throw antigravityFailure();
     const answer = result.structured_output;
     if (answer?.complete === false)
       throw new IncompleteEvidence("Antigravity reviewer reported incomplete evidence");
@@ -260,19 +262,19 @@ function parseStream(
       !answer.review ||
       Object.keys(answer).some((key) => key !== "complete" && key !== "review")
     )
-      throw failure();
+      throw antigravityFailure();
     const review = answer.review;
     for (const citation of review.coverage.callsites) {
       if (allowed.has(citation)) continue;
       const match = typeof citation === "string" && /^(.*):[1-9][0-9]*$/.exec(citation);
-      if (!match || !allowed.has(match[1]) || files.some((file) => file.path === citation)) throw failure();
+      if (!match || !allowed.has(match[1]) || files.some((file) => file.path === citation)) throw antigravityFailure();
     }
     for (const path of [
       ...review.coverage.instructionFiles,
       ...review.coverage.files.map((file: {path: string}) => file.path),
       ...[...review.findings, ...review.notes].map((item) => item.file).filter((file) => file !== null),
     ]) {
-      if (!allowed.has(path)) throw failure();
+      if (!allowed.has(path)) throw antigravityFailure();
     }
     const tokens: ReviewerInvocation["tokens"] = {};
     for (const key of ["input", "output", "total"] as const) {
@@ -295,7 +297,7 @@ export async function runNeon(
   const {model, evidence} = request;
   if (process.platform !== "linux") throw new Error("Antigravity isolation requires Linux");
   if (!model || !evidence || (evidence.kind === "draft" ? request.ranges : !request.ranges?.length))
-    throw failure();
+    throw antigravityFailure();
   neonEffort(model, request.effort);
   const files = evidence.kind === "code" ? evidence.files : undefined;
   const empty = files ? [] : undefined;
@@ -317,7 +319,7 @@ export async function runNeon(
   try {
     const config = join(home, ".gemini/config");
     for (const dir of [config, join(home, "work"), join(home, "tmp")]) mkdirSync(dir, {recursive: true});
-    if (!/^[/\w.+-]+$/.test(process.execPath)) throw failure();
+    if (!/^[/\w.+-]+$/.test(process.execPath)) throw antigravityFailure();
     writeFileSync(join(config, "gate.mjs"), gate);
     const hook = {type: "command", command: process.execPath + " ./gate.mjs", timeout: 10};
     writeFileSync(
@@ -354,7 +356,7 @@ export async function runNeon(
         throw new Error("Antigravity isolation gate not loaded");
       }
     };
-    if (trace().join() !== "D") throw failure();
+    if (trace().join() !== "D") throw antigravityFailure();
     writeFileSync(
       join(config, "ready"),
       JSON.stringify(Object.fromEntries((files ?? []).map((f) => [f.location, Buffer.byteLength(f.content)]))),
