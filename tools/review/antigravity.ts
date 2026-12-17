@@ -2,7 +2,7 @@ import {spawnReviewer} from "./neon-sandbox.ts";
 import type {IndexedFile} from "./neon-evidence.ts";
 import {accessSync, constants, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from "node:fs";
 import {isAbsolute, join} from "node:path";
-import {SubscriptionExhausted, type ReviewerInvocation, type ReviewRequest} from "./reviewers.ts";
+import {UnsupportedReviewPlatform, SubscriptionExhausted, type ReviewerInvocation, type ReviewRequest} from "./reviewers.ts";
 
 export function neonEffort(model?: string, effort?: string): string {
   const level = model?.match(/^gemini-4-neon-(low|medium|high|xhigh)$/)?.[1];
@@ -12,7 +12,10 @@ export function neonEffort(model?: string, effort?: string): string {
 }
 
 export function antigravityFailure(details = ""): Error {
-  if (/usage_limit_reached|quota exhausted|quota exceeded|usage limit (?:reached|exceeded)/i.test(details))
+  // Short-window capacity is never subscription exhaustion, even in a combined diagnostic.
+  if (/rate[ _-]limit|per[ _-](?:minute|second)|too many requests/i.test(details))
+    return new Error("Antigravity quota rate limit");
+  if (/usage_limit_reached|quota[ _-](?:exhausted|exceeded)|usage limit (?:reached|exceeded)/i.test(details))
     return new SubscriptionExhausted("Antigravity");
   if (/quota|rate.limit|resource.exhausted|too many requests/i.test(details))
     return new Error("Antigravity quota exhausted");
@@ -295,6 +298,7 @@ export async function runNeon(
   timeout = 300_000,
 ): Promise<ReviewerInvocation> {
   const {model, evidence} = request;
+  if (process.platform === "darwin") throw new UnsupportedReviewPlatform();
   if (process.platform !== "linux") throw new Error("Antigravity isolation requires Linux");
   if (!model || !evidence || (evidence.kind === "draft" ? request.ranges : !request.ranges?.length))
     throw antigravityFailure();

@@ -1588,7 +1588,7 @@ async function startReview(options: StartOptions): Promise<void> {
           if (saved && !saved.projects.includes(project)) return undefined;
           const effort = saved ? saved.effort : planned.effort;
           return preparePublicReview(repository, entry.integrationBranch ?? config.integrationBranch, promptInput, ranges, model, effort);
-        });
+        }, () => ({cwd: repository, ranges, prompt: reviewPrompt({...promptInput, evidenceOnly: false})}));
         const stats: ReviewPassStats = {
           elapsedMs: Date.now() - passStarted,
           ...(invocation.tokens ? {tokens: invocation.tokens} : {}),

@@ -23,7 +23,7 @@ test("only explicit usage exhaustion authorizes fallback", async () => {
   let calls = 0;
   try {
     secondary.invoke = async () => { calls++; return {text: "ok"} as never; };
-    for (const detail of ["usage_limit_reached", "quota exceeded", "rate limit", "resource exhausted", "login unavailable", "invalid output"]) {
+    for (const detail of ["usage_limit_reached", "quota exceeded", "rate limit", "resource exhausted", "quota exceeded per minute", "RESOURCE_EXHAUSTED: rate limit, quota exceeded per minute", "login unavailable", "invalid output"]) {
       primary.invoke = async () => { throw antigravityFailure(detail); };
       const pass: ReviewPassSelection = {pass: "diff", reviewer: "antigravity", model: "gemini-4-neon-high", onQuotaExhausted: {reviewer: "claude", model: "claude-opus-5-5"}};
       const request = {cwd: ".", prompt: "synthetic"} as ReviewRequest;
@@ -36,4 +36,26 @@ test("only explicit usage exhaustion authorizes fallback", async () => {
     }
     expect(calls).toBe(2);
   } finally { primary.invoke = originalPrimary; secondary.invoke = originalSecondary; }
+});
+
+import {UnsupportedReviewPlatform} from "./reviewers.ts";
+test("unsupported macOS Neon switches to Claude with distinct evidence", async () => {
+  const primary = getReviewer("antigravity"), secondary = getReviewer("claude");
+  const first = primary.invoke, second = secondary.invoke;
+  try {
+    primary.invoke = async () => {throw new UnsupportedReviewPlatform();};
+    secondary.invoke = async () => ({text: "ok"}) as never;
+    const pass: ReviewPassSelection = {pass: "confirmation", reviewer: "antigravity", model: "gemini-4-neon-high", onQuotaExhausted: {reviewer: "claude", model: "claude-haiku-5-5", effort: "high"}};
+    await invokePass(pass, {cwd: ".", prompt: "synthetic"} as ReviewRequest);
+    expect(pass.reviewer).toBe("claude");
+    expect(pass.switchedFrom?.reason).toBe("unsupported_platform");
+    expect(quotaEvidence(pass as unknown as Record<string, unknown>).switchedFrom?.reason).toBe("unsupported_platform");
+  } finally {primary.invoke = first; secondary.invoke = second;}
+});
+
+test("mixed persona overrides never attach an invalid fallback pair", () => {
+  for (const [primary, override, target] of [["antigravity", "claude", "claude"], ["claude", "antigravity", "opencode"]] as const) {
+    const passes = planReviewerPasses({templates: [{pass: "diff", reviewer: "codex"}], alternative: {when: {model: "writer"}, reviewer: primary, model: "gemini-4-neon-high", personas: {diff: {reviewer: override, model: override === "antigravity" ? "gemini-4-neon-high" : "primary"}}, onQuotaExhausted: {reviewer: target, model: "fallback"}}, explicit: {}, alternativesEnabled: true});
+    expect(passes[0]?.onQuotaExhausted).toBeUndefined();
+  }
 });

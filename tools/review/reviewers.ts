@@ -104,6 +104,10 @@ export function usageTokens(usage: unknown): ReviewerTokens | undefined {
   };
 }
 
+export class UnsupportedReviewPlatform extends Error {
+  constructor() { super("Antigravity isolation is unsupported on macOS"); }
+}
+
 export class SubscriptionExhausted extends Error {
   constructor(provider = "Claude") { super(`${provider} subscription quota exhausted (usage_limit_reached)`); }
 }

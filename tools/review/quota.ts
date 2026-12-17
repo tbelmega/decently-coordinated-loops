@@ -1,4 +1,9 @@
-/** Configuration and persisted selection evidence use the same closed shape. */
+/** Fallback invariants: only Claude -> OpenCode and Antigravity -> Claude;
+ * final persona reviewers determine eligibility; saved evidence preserves the pair;
+ * a switch is single-use and explicit selections never acquire eligibility. */
+export function quotaPair(source: string, target: string): boolean {
+  return (source === "claude" && target === "opencode") || (source === "antigravity" && target === "claude");
+}
 export interface OpenCodeTarget {
   reviewer: "opencode";
   model: string;
@@ -17,7 +22,7 @@ export interface QuotaEvidence {
     reviewer: "claude" | "antigravity";
     model?: string;
     effort?: string;
-    reason: "usage_limit_reached";
+    reason: "usage_limit_reached" | "unsupported_platform";
     destination: "default" | "public";
   };
 }
@@ -89,7 +94,7 @@ export function quotaEvidence(input: Record<string, unknown>): QuotaEvidence {
       !object(source) ||
       !((source.reviewer === "claude" && input.reviewer === "opencode") ||
         (source.reviewer === "antigravity" && input.reviewer === "claude" && source.destination === "default")) ||
-      source.reason !== "usage_limit_reached" ||
+      (source.reason !== "usage_limit_reached" && !(source.reason === "unsupported_platform" && source.reviewer === "antigravity")) ||
       input.onQuotaExhausted !== undefined ||
       (source.destination !== "public" && source.destination !== "default") ||
       (source.model !== undefined && typeof source.model !== "string") ||
@@ -107,8 +112,9 @@ export function quotaEvidence(input: Record<string, unknown>): QuotaEvidence {
     };
   }
   if (input.onQuotaExhausted === undefined) return {};
-  if (input.reviewer !== "claude" && input.reviewer !== "antigravity") throw new Error("invalid quota eligibility");
-  return {onQuotaExhausted: parseQuota(input.onQuotaExhausted, "saved quota fallback")};
+  const fallback = parseQuota(input.onQuotaExhausted, "saved quota fallback");
+  if (!quotaPair(String(input.reviewer), fallback.reviewer)) throw new Error("invalid quota eligibility");
+  return {onQuotaExhausted: fallback};
 }
 
 export function switchLabel(pass: QuotaEvidence): string {

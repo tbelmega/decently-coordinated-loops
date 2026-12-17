@@ -4363,6 +4363,21 @@ describe("subscription exhaustion", () => {
     const ledger = () => readItemLedger(repository, "quota");
     return {repository, data, fake, run, ledger, config};
   }
+  test("Neon quota fallback renders ordinary Claude repository instructions", () => {
+    const {run, config, fake, ledger} = setup();
+    config({when: {model: "writer"}, reviewer: "antigravity", model: neon,
+      onQuotaExhausted: {reviewer: "claude", model: "fallback", effort: "medium"}});
+    const result = run({AGY_BIN: fakeAgy("quota"), LIMIT_PASS: "none"});
+    expect(result.stderr).toBe("");
+    expect(result.status).toBe(0);
+    const calls = readFileSync(fake.log, "utf8").trim().split("\n").map(line => JSON.parse(line));
+    for (const call of calls) {
+      expect(call.prompt).toContain("Do not edit files, commit, push, fetch, or use the network");
+      expect(call.prompt).not.toContain("Use only supplied evidence");
+      expect(call.prompt).not.toContain("use read_file only on exact indexed locations");
+    }
+    expect(ledger().rounds[0].routing.finalPasses.every((pass: {reviewer: string}) => pass.reviewer === "claude")).toBe(true);
+  }, 30000);
   test("Neon labels a missing historical commit without losing the current review", () => {
     const {run, ledger, repository} = setup();
     expect(run({LIMIT_PASS: "none", FAKE_FINDINGS_JSON: JSON.stringify([fakeFinding()])}).status).toBe(0);

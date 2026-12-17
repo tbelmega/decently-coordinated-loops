@@ -1,4 +1,4 @@
-import type {QuotaEvidence} from "./quota.ts";
+import {quotaPair, type QuotaEvidence} from "./quota.ts";
 import type {
   ReviewAlternativeConfig,
   ReviewImplementerIdentity,
@@ -129,7 +129,7 @@ export function planReviewerPasses(input: {
     }
     return {
       pass: pass.pass,
-      ...((reviewer === "claude" || reviewer === "antigravity") && pass.onQuotaExhausted && !Object.values(input.explicit).some(Boolean)
+      ...(pass.onQuotaExhausted && quotaPair(reviewer, pass.onQuotaExhausted.reviewer) && !Object.values(input.explicit).some(Boolean)
         ? {onQuotaExhausted: pass.onQuotaExhausted} : {}),
       reviewer,
       ...(model ? {model} : {}),

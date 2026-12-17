@@ -1,4 +1,4 @@
-import {parseQuota, type QuotaFallback} from "./review/quota.ts";
+import {quotaPair, parseQuota, type QuotaFallback} from "./review/quota.ts";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import {isReviewerId, reviewerIds, type ReviewerId} from "./review/reviewers.ts";
@@ -533,8 +533,8 @@ function validateReviewAlternatives(alternatives: unknown, label: string): void 
     }
     if (candidate.onQuotaExhausted !== undefined) {
       const fallback = parseQuota(candidate.onQuotaExhausted, `${path}.onQuotaExhausted`);
-      if ((fallback.reviewer === "claude" && candidate.reviewer !== "antigravity") ||
-          (fallback.reviewer === "opencode" && candidate.reviewer !== "claude"))
+      if (![candidate.reviewer, ...Object.values(candidate.personas ?? {}).map(persona => typeof persona === "object" && persona !== null && "reviewer" in persona ? persona.reviewer : candidate.reviewer)]
+          .some(reviewer => quotaPair(String(reviewer), fallback.reviewer)))
         throw new Error(`${path}: quota fallback must route Antigravity to Claude or Claude to OpenCode`);
     }
     if (candidate.personas !== undefined) validateReviewAlternativePersonas(candidate.personas, `${path}.personas`);
