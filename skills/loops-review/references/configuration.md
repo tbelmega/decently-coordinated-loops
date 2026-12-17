@@ -121,12 +121,12 @@ Optional on a matched alternative, for both code and draft review:
 ```
 
 Replace the example IDs with installed models. The first matching alternative alone can
-authorize a switch. An explicit reviewer, model or effort flag pins the selection. Only a
+authorize a switch. An explicit reviewer, model or effort flag pins the selection. A
 Claude first-party subscription error with the structured `usage_limit_reached` code, or an
-Antigravity provider diagnostic explicitly reporting usage-limit exhaustion, can switch a primary pass.
+Antigravity provider diagnostic explicitly reporting usage-limit exhaustion, can switch a primary pass on usage exhaustion.
 Antigravity alternatives may use a Claude `onQuotaExhausted` tuple with optional `personas`
 model and effort overrides. Generic rate limits do not authorize that switch.
-On macOS, an unpinned Antigravity selection uses its configured Claude fallback because
+Separately, on macOS, an unpinned Antigravity selection uses its configured Claude fallback because
 the Neon sandbox requires Linux; switch evidence records `unsupported_platform`. Generic throttling, invalid output and coverage failures still fail.
 One switch per affected pass keeps the same inputs and round. A fallback failure ends the
 attempt. Evidence names both selections. A code retry keeps the last attempted tuple and

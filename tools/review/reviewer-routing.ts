@@ -96,6 +96,7 @@ export function planReviewerPasses(input: {
   saved?: ReviewPassSelection[];
   explicit: ReviewExplicitSelection;
   alternativesEnabled: boolean;
+  platform?: NodeJS.Platform;
 }): ReviewPassSelection[] {
   // A retry keeps each pass on the tuple it ran with; a pass the earlier attempt did
   // not run (a widened round adds the round-1 personas) is planned like a first attempt.
@@ -126,6 +127,12 @@ export function planReviewerPasses(input: {
       ?? input.explicit.effort ?? pass.effort;
     if (input.alternativesEnabled && reviewer === "cursor" && effort) {
       throw new Error("cursor reviewer does not support effort; omit effort or select a reviewer that supports it");
+    }
+    if ((input.platform ?? process.platform) === "darwin" && reviewer === "antigravity" &&
+        pass.onQuotaExhausted?.reviewer === "claude" && !Object.values(input.explicit).some(Boolean)) {
+      return {pass: pass.pass, reviewer: "claude", model: pass.onQuotaExhausted.model,
+        ...(pass.onQuotaExhausted.effort ? {effort: pass.onQuotaExhausted.effort} : {}),
+        switchedFrom: {reviewer: "antigravity", model, effort, reason: "unsupported_platform", destination: "default"}};
     }
     return {
       pass: pass.pass,

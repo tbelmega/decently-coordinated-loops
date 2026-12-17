@@ -77,7 +77,7 @@ if (hook("finish")==="deny") {
   emit({event:"step_update",step_update:{conversation_id:"session",state:"ERROR",step_type:"finish"}});
   process.exit(0);
 }
-if (mode==="quota") {console.error("quota exceeded PRIVATE");process.exit(1)}
+if (mode==="quota") {console.error("individual quota reached PRIVATE");process.exit(1)}
 if(mode==="history-gap") {
   const history=JSON.parse(content.split("SNAPSHOT_INDEX=")[1].split("\\n")[0]).historical;
   if(!history.some(h=>h.revision==="f".repeat(40) && h.path==="change.txt" && h.unavailable===true)) process.exit(27);

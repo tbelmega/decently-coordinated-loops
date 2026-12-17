@@ -13,9 +13,9 @@ export function neonEffort(model?: string, effort?: string): string {
 
 export function antigravityFailure(details = ""): Error {
   // Short-window capacity is never subscription exhaustion, even in a combined diagnostic.
-  if (/rate[ _-]limit|per[ _-](?:minute|second)|too many requests/i.test(details))
+  if (/rate[ _-]?limit|per[ _-]?(?:minute|second)|requests?\/(?:min|sec)|retry in \d+(?:\.\d+)?\s*s|too many requests/i.test(details))
     return new Error("Antigravity quota rate limit");
-  if (/usage_limit_reached|quota[ _-](?:exhausted|exceeded)|usage limit (?:reached|exceeded)/i.test(details))
+  if (/usage_limit_reached|(?:individual|third-party) quota reached|You have exhausted your quota on this model\.|usage limit (?:reached|exceeded)/i.test(details))
     return new SubscriptionExhausted("Antigravity");
   if (/quota|rate.limit|resource.exhausted|too many requests/i.test(details))
     return new Error("Antigravity quota exhausted");

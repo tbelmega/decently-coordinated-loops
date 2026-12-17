@@ -23,11 +23,11 @@ test("only explicit usage exhaustion authorizes fallback", async () => {
   let calls = 0;
   try {
     secondary.invoke = async () => { calls++; return {text: "ok"} as never; };
-    for (const detail of ["usage_limit_reached", "quota exceeded", "rate limit", "resource exhausted", "quota exceeded per minute", "RESOURCE_EXHAUSTED: rate limit, quota exceeded per minute", "login unavailable", "invalid output"]) {
+    for (const detail of ["usage_limit_reached", "individual quota reached", "rate limit", "resource exhausted", "quota exceeded per minute", "RESOURCE_EXHAUSTED: rate limit, quota exceeded per minute", "login unavailable", "invalid output"]) {
       primary.invoke = async () => { throw antigravityFailure(detail); };
       const pass: ReviewPassSelection = {pass: "diff", reviewer: "antigravity", model: "gemini-4-neon-high", onQuotaExhausted: {reviewer: "claude", model: "claude-opus-5-5"}};
       const request = {cwd: ".", prompt: "synthetic"} as ReviewRequest;
-      if (["usage_limit_reached", "quota exceeded"].includes(detail)) {
+      if (["usage_limit_reached", "individual quota reached"].includes(detail)) {
         expect(antigravityFailure(detail)).toBeInstanceOf(SubscriptionExhausted);
         await invokePass(pass, request);
         expect(pass.reviewer).toBe("claude");
@@ -58,4 +58,17 @@ test("mixed persona overrides never attach an invalid fallback pair", () => {
     const passes = planReviewerPasses({templates: [{pass: "diff", reviewer: "codex"}], alternative: {when: {model: "writer"}, reviewer: primary, model: "gemini-4-neon-high", personas: {diff: {reviewer: override, model: override === "antigravity" ? "gemini-4-neon-high" : "primary"}}, onQuotaExhausted: {reviewer: target, model: "fallback"}}, explicit: {}, alternativesEnabled: true});
     expect(passes[0]?.onQuotaExhausted).toBeUndefined();
   }
+});
+
+test("provider subscription wording switches, generic quotas and throttle variants do not", () => {
+  for (const message of ["individual quota reached", "third-party quota reached", "You have exhausted your quota on this model."])
+    expect(antigravityFailure(message)).toBeInstanceOf(SubscriptionExhausted);
+  for (const message of ["quota exceeded", "disk quota exceeded", "Quota exceeded: GenerateRequestsPerMinute", "rateLimitExceeded: Quota exceeded", "Quota exceeded: 60 requests/min", "RESOURCE_EXHAUSTED: Quota exceeded, retry in 5s"])
+    expect(antigravityFailure(message)).not.toBeInstanceOf(SubscriptionExhausted);
+});
+
+test("macOS plans Claude before preparing Neon evidence", () => {
+  const input = {templates: [{pass: "diff" as const, reviewer: "codex" as const}], alternative: {when: {model: "writer"}, reviewer: "antigravity" as const, model: "gemini-4-neon-high", onQuotaExhausted: {reviewer: "claude" as const, model: "claude-opus-5-5"}}, explicit: {}, alternativesEnabled: true, platform: "darwin" as const};
+  expect(planReviewerPasses(input)[0]).toMatchObject({reviewer: "claude", switchedFrom: {reason: "unsupported_platform"}});
+  expect(planReviewerPasses({...input, explicit: {model: "gemini-4-neon-high"}})[0]?.reviewer).toBe("antigravity");
 });
