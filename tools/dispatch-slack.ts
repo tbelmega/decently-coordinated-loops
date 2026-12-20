@@ -93,6 +93,9 @@ const ITEM_PROBLEMS: [RegExp, string][] = [
   [/^WARN (?:park|release|snooze) (\S+): (.*)$/, ""],
 ];
 
+/** One label for the whole run, independent of event order and message truncation.
+ * Failure, problems or any owner action outrank approval and decision requests.
+ * Only routine updates are FYI. Keep each item in its first applicable section. */
 export function buildStatus(input: StatusInput): string {
   const { output } = input;
   const lines = output.split(/\r?\n/);
@@ -138,11 +141,12 @@ export function buildStatus(input: StatusInput): string {
   };
   const outcomes = events.filter((event): event is OutcomeEvent => event.event === "outcome");
 
-  let decision = false;
+  let ownerAction = false;
   for (const event of outcomes) {
     const item = input.item(event.slug);
-    if (item?.nextActor === "owner" && (item.awaiting === "decide" || item.awaiting === "approve")) decision = true;
-    if (item?.nextActor === "owner") list(event.slug, "Needs you", `${name(event.slug)} (${AWAITED[item.awaiting ?? ""] ?? "your turn"})`);
+    if (item?.nextActor !== "owner") continue;
+    if (item.awaiting !== "decide" && item.awaiting !== "approve") ownerAction = true;
+    list(event.slug, "Needs you", `${name(event.slug)} (${AWAITED[item.awaiting ?? ""] ?? "your turn"})`);
   }
   for (const event of outcomes) {
     const project = hunt(event.slug);
@@ -186,8 +190,8 @@ export function buildStatus(input: StatusInput): string {
 
   const time = input.start.toLocaleString("en-US", { weekday: "short", hour: "numeric", minute: "2-digit", timeZone: input.timeZone }).replace(/ /g, " ");
   const paused = input.paused ? " (paused)" : "";
-  const label = decision ? attention.decision
-    : failed || sections.get("Needs you")!.length || sections.get("Problems")!.length ? attention.action : attention.info;
+  const label = failed || ownerAction || sections.get("Problems")!.length ? attention.action
+    : sections.get("Needs you")!.length ? attention.decision : attention.info;
   const result: string[] = [`${label}\n*Central Dispatch, ${time}${paused}*`];
   if (failed) {
     result.push(`*Run failed* (${input.timedOut ? `stopped after ${RUN_LIMIT_MINUTES} minutes` : `exit code ${input.exitCode}`})`);

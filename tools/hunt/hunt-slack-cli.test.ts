@@ -66,6 +66,16 @@ describe("cli-hunt-slack", () => {
     ]);
   });
 
+  test("questions and reminders without recipients keep the decision label", async () => {
+    for (const recipients of [undefined, []]) {
+      const { run, text, bodies } = setup(Array(2).fill({ ok: true, ts: "1700000000.000100" }), true, recipients);
+      for (const kind of ["question", "reminder"]) {
+        await run("post", "--text-file", text("Ask"), "--marker", `hunt-${kind}: q`, ...(kind === "reminder" ? ["--thread", "1700000000.000100"] : []));
+        expect(bodies.at(-1)!.get("text")).toBe(`🟡 Decision needed\nAsk\n\nhunt-${kind}: q`);
+      }
+    }
+  });
+
   test("refuses a malformed recipient before sending", async () => {
     const { run, text, bodies } = setup([], true, ["U0000002><!channel"]);
     await expect(run("post", "--text-file", text("x"), "--marker", "hunt-question: q")).rejects.toThrow("Slack user ID");

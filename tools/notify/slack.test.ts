@@ -38,6 +38,16 @@ describe("post", () => {
     expect(calls[0]!.init.redirect).toBe("error");
   });
 
+  test("decision mentions are unique, validated and counted with escaped text", async () => {
+    const { slack, calls } = client(Array(2).fill({ ok: true, ts: "1700000000.000100" }));
+    await slack.post("Ask", undefined, false, []);
+    await slack.post("Ask", undefined, false, ["U0000002", "U0000002"]);
+    expect(calls.map(c => c.params.text)).toEqual(["🟡 Decision needed\nAsk", "🟡 Decision needed <@U0000002>\nAsk"]);
+    await expect(slack.post("Ask", undefined, false, [TOKEN])).rejects.toThrow(/^Invalid Slack user ID$/);
+    await expect(slack.post("&".repeat(799), undefined, false, [])).rejects.toThrow("message limit");
+    expect(calls).toHaveLength(2);
+  });
+
   test("replies in a thread", async () => {
     const { slack, calls } = client([{ ok: true, ts: "1700000001.000100" }]);
     await slack.post("Fixed", "1700000000.000100");

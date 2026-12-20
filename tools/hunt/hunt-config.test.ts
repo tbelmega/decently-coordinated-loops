@@ -51,6 +51,20 @@ describe("validateHuntConfig", () => {
     expect(hunt.app!.trusted.github).toEqual(["someone"]);
   });
 
+  test("decision routing is optional, independent of trust and rejects malformed lists without exposing values", () => {
+    const load = (decisionRecipients: unknown) => validateHuntConfig({
+      app: { ...minimal, slack: { channel: "C0123456", tokenFile: "~/bot", decisionRecipients } },
+    }, ["app"]).app!;
+    for (const ids of [[], ["U0000001", "W0000002"]]) {
+      expect(load(ids).slack!.decisionRecipients).toEqual(ids);
+      expect(load(ids).trusted.slack).toEqual([]);
+    }
+    for (const value of ["U0000001", [" "], ["xoxb-1-secret"]]) {
+      expect(() => load(value)).toThrow("decisionRecipients");
+      expect(() => load(value)).not.toThrow("xoxb-1-secret");
+    }
+  });
+
   test("accepts a Slack channel and trusted Slack users", () => {
     const slack = { channel: "C0123456", tokenFile: "~/.secrets/slack-app" };
     const hunt = validateHuntConfig({ app: { ...minimal, slack, trusted: { slack: ["U0123456"] } } }, ["app"]);

@@ -66,6 +66,7 @@ test("one combined report, confirming run dates, direct and separate fixes, olde
     });
     tick(); tick(); tick();
     expect(attempts).toHaveLength(2);
+    expect(sent[0]).toStartWith("🔵 FYI\n");
     expect(sent[0]).toContain("22 hunts · 8 bugs found · 5 fixed · 3 waiting");
     expect(sent[0]).toContain("Earlier findings (2)");
     expect(sent[0]).toContain("board mismatch");

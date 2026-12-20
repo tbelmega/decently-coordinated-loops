@@ -43,6 +43,19 @@ describe("buildStatus", () => {
     expect(status({ output: "DISPATCHED=1 STARTED_THIS_TICK=0\n" })).toContain("1 job running.");
   });
 
+  test("owner actions and run failures outrank decisions regardless of order", () => {
+    for (const awaiting of ["approve", "decide"]) {
+      const items = { a: { title: "A", nextActor: "owner", awaiting }, b: { title: "B", nextActor: "owner", awaiting: "unblock" } };
+      const events = [ended("a", "advanced")];
+      expect(status({ items, events })).toStartWith("🟡 Decision needed\n");
+      expect(status({ items, events, exitCode: 1 })).toStartWith("🔴 Action needed\n");
+      expect(status({ items, events, timedOut: true })).toStartWith("🔴 Action needed\n");
+      const both = [...events, ended("b", "advanced")];
+      expect(status({ items, events: both })).toStartWith("🔴 Action needed\n");
+      expect(status({ items, events: both.reverse() })).toStartWith("🔴 Action needed\n");
+    }
+  });
+
   test("a busy run lists each item once, in the first section that fits", () => {
     const agent = (title: string) => ({ title, nextActor: "agent" });
     const text = status({
@@ -61,7 +74,7 @@ describe("buildStatus", () => {
     });
     expect(text).toBe(
       [
-        "🟡 Decision needed",
+        "🔴 Action needed",
         HEAD,
         "*Needs you*",
         "• Item B (your decision)",

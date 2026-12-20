@@ -94,7 +94,8 @@ export class SlackClient {
   ) {}
 
   /** Posts to the channel, or into `thread` (with `broadcast`, also shown in the channel), and
-   * returns the message's timestamp. */
+   * returns the message's timestamp. Passing a recipient list marks a decision request,
+   * including an empty list when the question needs no direct mentions. */
   async post(text: string, thread?: string, broadcast = false, decisionRecipients?: readonly string[]): Promise<string> {
     if (text.trim() === "" || text.length > MAX_TEXT) throw new Error(`a Slack message must have 1 to ${MAX_TEXT} characters`);
     if (broadcast && thread === undefined) throw new Error("only a thread reply can be broadcast");

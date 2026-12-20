@@ -191,7 +191,7 @@ function render(options: Options, projects: string[], week: Week, marker: string
   const fixed = reports.flatMap(r => r.fixed), waiting = reports.flatMap(r => r.waiting);
   const unknown = reports.flatMap(r => r.unverified), earlier = reports.flatMap(r => r.earlier);
   const title = week.start + " to " + week.end + (reports.length < projects.length || reports.some(r => r.incomplete) ? " (incomplete)" : "");
-  const headline = [attention.info + " " + title];
+  const headline = [title];
   if (reports.length) {
     headline.push(count(total("runs"), "hunt"), count(fixed.length + waiting.length + unknown.length, "bug") + " found",
       fixed.length + " fixed", waiting.length + " waiting");
@@ -199,7 +199,7 @@ function render(options: Options, projects: string[], week: Week, marker: string
     breakdown.push(count(total("questions"), "open question") + " · " + count(total("disputes"), "dispute"));
   }
   const section = (name: string, lines: string[]) => lines.length ? ["", name + " (" + lines.length + ")", ...lines.map(line => "• " + line)] : [];
-  const lines = [headline.join(" · "), ...breakdown, ...section("Fixed", fixed), ...section("Waiting for a fix", waiting),
+  const lines = [attention.info, headline.join(" · "), ...breakdown, ...section("Fixed", fixed), ...section("Waiting for a fix", waiting),
     ...section("Unverified", unknown), ...section("Earlier findings", earlier),
     ...section("Undated findings", reports.flatMap(r => r.undated))];
   const footer = "\n\n" + marker;

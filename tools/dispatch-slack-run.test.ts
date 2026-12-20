@@ -248,6 +248,7 @@ describe("runTestMessage", () => {
     const good = setup("true");
     expect(await runTestMessage(good.deps)).toBe(0);
     expect(good.sent).toHaveLength(1);
+    expect(good.sent[0]!.get("text")).toStartWith("🔵 FYI\n");
     const bad = setup("true", {}, async () => new Response(JSON.stringify({ ok: false, error: "nope" })));
     expect(await runTestMessage(bad.deps)).toBe(1);
     expect(await runTestMessage(setup("true", null).deps)).toBe(1);
