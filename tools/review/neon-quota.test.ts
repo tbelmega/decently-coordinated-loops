@@ -11,7 +11,7 @@ test("Antigravity plans Claude fallback and retains confirmation model", () => {
 });
 
 import {antigravityFailure} from "./antigravity.ts";
-import {getReviewer, SubscriptionExhausted, type ReviewRequest} from "./reviewers.ts";
+import {AntigravityReviewTimeout, getReviewer, SubscriptionExhausted, type ReviewRequest} from "./reviewers.ts";
 import {invokePass} from "./invoke-pass.ts";
 import type {ReviewPassSelection} from "./reviewer-routing.ts";
 
@@ -89,4 +89,43 @@ test("login failure evidence cannot authorize a Claude to OpenCode switch", () =
   expect(() => quotaEvidence({reviewer: "opencode", switchedFrom: {
     reviewer: "claude", reason: "login_unavailable", destination: "default",
   }})).toThrow("invalid quota switch evidence");
+});
+
+test("only two consecutive review deadlines within an eligible pass switch to Claude", async () => {
+  const primary = getReviewer("antigravity");
+  const secondary = getReviewer("claude");
+  const originalPrimary = primary.invoke;
+  const originalSecondary = secondary.invoke;
+  const request: ReviewRequest = {cwd: ".", prompt: "synthetic"};
+  const selection = (): ReviewPassSelection => ({
+    pass: "diff", reviewer: "antigravity", model: "gemini-4-neon-high",
+    onQuotaExhausted: {reviewer: "claude", model: "claude-opus-5-5"},
+  });
+  try {
+    const calls: string[] = [];
+    let remaining = 1;
+    primary.invoke = async () => {
+      calls.push("primary");
+      if (remaining-- > 0) throw new AntigravityReviewTimeout();
+      return {text: "ok"} as never;
+    };
+    secondary.invoke = async () => { calls.push("fallback"); return {text: "ok"} as never; };
+    const recovered = selection();
+    await invokePass(recovered, request);
+    expect(recovered.switchedFrom).toBeUndefined();
+    expect(calls.splice(0)).toEqual(["primary", "primary"]);
+    remaining = 3;
+    await expect(invokePass({...selection(), onQuotaExhausted: undefined}, request)).rejects.toThrow("timeout");
+    expect(calls.splice(0)).toEqual(["primary"]);
+    const switched = selection();
+    await invokePass(switched, request);
+    expect(calls.splice(0)).toEqual(["primary", "primary", "fallback"]);
+    expect(quotaEvidence({...switched}).switchedFrom?.reason).toBe("consecutive_timeouts");
+    primary.invoke = async () => { throw new Error("Antigravity timeout"); };
+    await expect(invokePass(selection(), request)).rejects.toThrow("timeout");
+    expect(calls).toEqual([]);
+  } finally {
+    primary.invoke = originalPrimary;
+    secondary.invoke = originalSecondary;
+  }
 });

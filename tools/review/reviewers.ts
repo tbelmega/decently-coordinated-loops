@@ -100,6 +100,10 @@ export function usageTokens(usage: unknown): ReviewerTokens | undefined {
   };
 }
 
+export class AntigravityReviewTimeout extends Error {
+  constructor() { super("Antigravity timeout"); }
+}
+
 export class AntigravityLoginUnavailable extends Error {
   constructor() { super("Antigravity login unavailable, check agy authentication and OS keyring"); }
 }

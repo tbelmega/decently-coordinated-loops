@@ -1,7 +1,7 @@
 import {spawn} from "node:child_process";
 import {accessSync, constants, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from "node:fs";
 import {isAbsolute, join} from "node:path";
-import {AntigravityLoginUnavailable, UnsupportedReviewPlatform, SubscriptionExhausted, type ReviewerInvocation, type ReviewRequest} from "./reviewers.ts";
+import {AntigravityReviewTimeout, AntigravityLoginUnavailable, UnsupportedReviewPlatform, SubscriptionExhausted, type ReviewerInvocation, type ReviewRequest} from "./reviewers.ts";
 
 export function neonEffort(model?: string, effort?: string): string {
   const level = model?.match(/^gemini-4-neon-(low|medium|high|xhigh)$/)?.[1];
@@ -106,7 +106,7 @@ function launch(
       error ??= reason;
       kill();
     };
-    const timer = setTimeout(() => stop(new Error("Antigravity timeout")), timeout);
+    const timer = setTimeout(() => stop(input !== undefined && !probe ? new AntigravityReviewTimeout() : new Error("Antigravity timeout")), timeout);
     let stdout = "",
       stderr = "",
       bytes = 0,

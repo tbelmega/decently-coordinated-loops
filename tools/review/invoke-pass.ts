@@ -1,4 +1,4 @@
-import {AntigravityLoginUnavailable, getReviewer, UnsupportedReviewPlatform, SubscriptionExhausted, type ReviewerInvocation, type ReviewRequest} from "./reviewers.ts";
+import {AntigravityReviewTimeout, AntigravityLoginUnavailable, getReviewer, UnsupportedReviewPlatform, SubscriptionExhausted, type ReviewerInvocation, type ReviewRequest} from "./reviewers.ts";
 import {contributorModel, quotaPair} from "./quota.ts";
 import type {ReviewPassSelection} from "./reviewer-routing.ts";
 
@@ -19,14 +19,23 @@ export async function invokePass(
     if (!prepared) throw new Error("Contributor selection lacks a verified public review context");
     return prepared();
   }
+  const invokePrimary = () => getReviewer(pass.reviewer).invoke({...request, model: pass.model, effort: pass.effort});
   try {
-    return await getReviewer(pass.reviewer).invoke({...request, model: pass.model, effort: pass.effort});
+    try {
+      return await invokePrimary();
+    } catch (error) {
+      // Only a review deadline is retryable. Discovery and isolation probes fail closed.
+      if (!(error instanceof AntigravityReviewTimeout) || pass.reviewer !== "antigravity" ||
+          pass.onQuotaExhausted?.reviewer !== "claude") throw error;
+      return await invokePrimary();
+    }
   } catch (error) {
     const fallback = pass.onQuotaExhausted;
     if (pass.reviewer !== "antigravity" && pass.reviewer !== "claude") throw error;
     if (!fallback || !quotaPair(pass.reviewer, fallback.reviewer)) throw error;
     const reason = error instanceof SubscriptionExhausted ? "usage_limit_reached"
       : pass.reviewer === "antigravity" && error instanceof UnsupportedReviewPlatform ? "unsupported_platform"
+      : pass.reviewer === "antigravity" && error instanceof AntigravityReviewTimeout ? "consecutive_timeouts"
       : pass.reviewer === "antigravity" && error instanceof AntigravityLoginUnavailable ? "login_unavailable"
       : undefined;
     if (!reason) throw error;

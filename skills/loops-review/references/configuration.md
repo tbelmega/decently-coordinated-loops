@@ -132,6 +132,9 @@ fallback to pinned reviewers or to a Claude login failure. Generic rate limits
 do not authorize that switch.
 Separately, on macOS, an unpinned Antigravity selection uses its configured Claude fallback because
 the Neon adapter requires Linux; switch evidence records `unsupported_platform`. Generic throttling, invalid output and coverage failures still fail.
+An eligible Antigravity pass retries one timed-out review immediately with the same inputs.
+A second consecutive review deadline switches to its configured Claude fallback and records
+`consecutive_timeouts`. Model discovery and isolation probe timeouts still fail.
 One switch per affected pass keeps the same inputs and round. A fallback failure ends the
 attempt. Evidence names both selections. A code retry keeps the last attempted tuple and
 any unspent saved eligibility. A fresh logical round resolves the configured primary again.
