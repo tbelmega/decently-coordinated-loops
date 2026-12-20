@@ -1,3 +1,4 @@
+import { attention } from "../notify/slack.ts";
 import { existsSync, lstatSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseItemFileText } from "../parse.ts";
@@ -190,7 +191,7 @@ function render(options: Options, projects: string[], week: Week, marker: string
   const fixed = reports.flatMap(r => r.fixed), waiting = reports.flatMap(r => r.waiting);
   const unknown = reports.flatMap(r => r.unverified), earlier = reports.flatMap(r => r.earlier);
   const title = week.start + " to " + week.end + (reports.length < projects.length || reports.some(r => r.incomplete) ? " (incomplete)" : "");
-  const headline = [title];
+  const headline = [attention.info + " " + title];
   if (reports.length) {
     headline.push(count(total("runs"), "hunt"), count(fixed.length + waiting.length + unknown.length, "bug") + " found",
       fixed.length + " fixed", waiting.length + " waiting");

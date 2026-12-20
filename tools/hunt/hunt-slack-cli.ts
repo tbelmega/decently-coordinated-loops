@@ -5,7 +5,7 @@ import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { loadConfig } from "../config.ts";
-import { readSlackToken, SlackClient, type SlackFetch } from "../notify/slack.ts";
+import { attention, readSlackToken, SlackClient, type SlackFetch } from "../notify/slack.ts";
 import { expandHome } from "../registration.ts";
 
 export const USAGE = `usage: bun cli-hunt-slack.ts <command> --project <name> --data-repo <dir> [options]
@@ -84,7 +84,14 @@ export async function runHuntSlack(argv: string[], io: SlackCliIO = defaultIO): 
   } else if (command === "post") {
     const text = readFileSync(required("text-file"), "utf8").trim();
     if (text === "") throw new Error("--text-file is empty");
-    io.out(await slack.post(`${text}\n\n${marker()}`, options.thread));
+    const tag = marker();
+    const body = `${text}\n\n${tag}`;
+    if (/^hunt-(question|reminder): /.test(tag)) {
+      io.out(await slack.post(body, options.thread, false, hunt.slack.decisionRecipients ?? []));
+    } else {
+      const label = tag.startsWith("hunt-fix: ") ? attention.resolved : attention.info;
+      io.out(await slack.post(`${label}\n${body}`, options.thread));
+    }
   } else if (command === "find") {
     io.out((await slack.find(marker(), dayBefore(required("since"), "since"), options.thread)) ?? "none");
   } else if (command === "day") {
@@ -95,7 +102,7 @@ export async function runHuntSlack(argv: string[], io: SlackCliIO = defaultIO): 
     if (existing !== undefined) {
       io.out(existing);
     } else {
-      const posted = await slack.post(`Bug hunt log - ${day}\n\n${dayMarker}`);
+      const posted = await slack.post(`${attention.info}\nBug hunt log - ${day}\n\n${dayMarker}`);
       const winner = (await slack.find(dayMarker, oldest)) ?? posted;
       if (winner !== posted) {
         // Another concurrent firing won the race; remove the duplicate parent best-effort.

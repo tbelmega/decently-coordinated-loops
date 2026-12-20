@@ -1973,7 +1973,7 @@ describe("pipeline watch", () => {
     expect(b.read("BOARD.md")).toContain(`](items/${SLUG}.md)`);
     expect(calls.shell).toEqual(["ci-status", `ci-claim 'web' '${RED_SHA}' '7' '${SLUG}'`]);
     expect(calls.posts.map((p) => [p.marker, p.thread, p.broadcast])).toEqual([[`pipeline-watch ${SLUG} detected`, undefined, false]]);
-    expect(calls.posts[0]!.text).toStartWith("Pipeline failure detected, agent is investigating.\n");
+    expect(calls.posts[0]!.text).toStartWith("🔵 FYI\nPipeline failure detected, agent is investigating.\n");
     const state = JSON.parse(b.read(`pipeline/${HOUSEHOLD}.json`));
     expect(state.events.map((e: { status: string; thread?: string; text?: string }) => [e.status, e.thread, e.text])).toEqual([["posted", calls.posts[0]!.ts, undefined]]);
     expect(readState(b.statePath)!.entries.map((e) => [e.slug, e.kind])).toEqual([[SLUG, "build"]]);
@@ -2038,7 +2038,7 @@ describe("pipeline watch", () => {
     };
     expect(runTick(b.deps({ ...down.overrides, now: () => now }), { host: HOST })).toBe(0);
     expect(down.calls.posts.map((p) => [p.marker, p.thread])).toEqual([[`pipeline-watch ${SLUG} fixed`, first.calls.posts[0]!.ts]]);
-    expect(down.calls.posts[0]!.text).toStartWith("Fixed; verified on a green pipeline run that contains it.");
+    expect(down.calls.posts[0]!.text).toStartWith("🟢 Resolved\nFixed; verified on a green pipeline run that contains it.");
   }, PIPELINE_TICK_TIMEOUT_MS);
 
   test("a fixing decision posts one reply naming host and slot, once across ticks", () => {
@@ -2060,7 +2060,7 @@ describe("pipeline watch", () => {
       [`pipeline-watch ${SLUG} detected`, undefined],
       [`pipeline-watch ${SLUG} fixing`, calls.posts[0]!.ts],
     ]);
-    expect(calls.posts[1]!.text).toStartWith("Fix is in-progress, assigned to worker-a/slot-2. Do not try to fix in parallel.");
+    expect(calls.posts[1]!.text).toStartWith("🔵 FYI\nFix is in-progress, assigned to worker-a/slot-2. Do not try to fix in parallel.");
   }, PIPELINE_TICK_TIMEOUT_MS);
 
   test("a hand-off is broadcast in the thread with the agent's summary, secrets redacted", () => {
@@ -2074,7 +2074,7 @@ describe("pipeline watch", () => {
     expect(runTick(b.deps({ ...overrides, now: () => now }), { host: HOST })).toBe(0);
     const reply = calls.posts[1]!;
     expect([reply.marker, reply.thread, reply.broadcast]).toEqual([`pipeline-watch ${SLUG} handoff`, calls.posts[0]!.ts, true]);
-    expect(reply.text).toStartWith("Agent cannot fix autonomously, waiting for pick up by human engineer for attended session.");
+    expect(reply.text).toStartWith("🔴 Action needed\nAgent cannot fix autonomously, waiting for pick up by human engineer for attended session.");
     expect(reply.text).toContain("key [redacted], token [redacted], password=[redacted]");
     for (const secret of ["AKIA", "xoxb-", "hunter2"]) expect(reply.text).not.toContain(secret);
   }, PIPELINE_TICK_TIMEOUT_MS);
@@ -2308,7 +2308,7 @@ describe("pipeline watch", () => {
       [`pipeline-watch ${SLUG} detected`, undefined],
       [`pipeline-watch ${SLUG} resolved`, calls.posts[0]!.ts],
     ]);
-    expect(calls.posts[1]!.text).toStartWith("Pipeline is green again at bbbbbbb without an agent fix; closing.");
+    expect(calls.posts[1]!.text).toStartWith("🟢 Resolved\nPipeline is green again at bbbbbbb without an agent fix; closing.");
   }, PIPELINE_TICK_TIMEOUT_MS);
 
   test("watch runs the pipeline watch alone: it files and posts, but starts, probes and records no dispatch work", () => {

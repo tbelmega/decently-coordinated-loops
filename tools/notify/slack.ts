@@ -39,6 +39,13 @@ interface Answer {
   response_metadata?: { next_cursor?: string };
 }
 
+export const attention = {
+  info: "🔵 FYI",
+  resolved: "🟢 Resolved",
+  decision: "🟡 Decision needed",
+  action: "🔴 Action needed",
+} as const;
+
 const MAX_TEXT = 4000;
 const TIMEOUT_MS = 30_000;
 const TIMESTAMP = /^\d{10}\.\d{6}$/;
@@ -88,12 +95,22 @@ export class SlackClient {
 
   /** Posts to the channel, or into `thread` (with `broadcast`, also shown in the channel), and
    * returns the message's timestamp. */
-  async post(text: string, thread?: string, broadcast = false): Promise<string> {
+  async post(text: string, thread?: string, broadcast = false, decisionRecipients?: readonly string[]): Promise<string> {
     if (text.trim() === "" || text.length > MAX_TEXT) throw new Error(`a Slack message must have 1 to ${MAX_TEXT} characters`);
     if (broadcast && thread === undefined) throw new Error("only a thread reply can be broadcast");
+    // Only IDs from project configuration may produce Slack markup.
+    let body = escapeText(text);
+    if (decisionRecipients !== undefined) {
+      const mentions = [...new Set(decisionRecipients)].map(id => {
+        if (!/^[UW][A-Z0-9]{6,}$/.test(id)) throw new Error("Invalid Slack user ID");
+        return `<@${id}>`;
+      });
+      body = [attention.decision, ...mentions].join(" ") + "\n" + body;
+      if (body.length > MAX_TEXT) throw new Error("Slack decision message exceeds the message limit");
+    }
     const answer = await this.call("chat.postMessage", {
       channel: this.options.channel,
-      text: escapeText(text),
+      text: body,
       unfurl_links: "false",
       unfurl_media: "false",
       ...(thread === undefined ? {} : { thread_ts: requireTimestamp(thread) }),

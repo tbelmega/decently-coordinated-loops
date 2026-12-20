@@ -361,6 +361,9 @@ describe("state, due, text", () => {
     expect(parts[0]!.broadcast).toBe(false);
     const long = { ...event, event: "handoff" as const, text: Array.from({ length: 2000 }, (_, i) => `line ${i} AKIAABCDEFGHIJKLMNOP`).join("\n") };
     const split = eventParts(long);
+    expect(parts[0]!.text.startsWith("🔵 FYI\n")).toBe(true);
+    expect(eventParts({ ...event, event: "fixed" })[0]!.text.startsWith("🟢 Resolved\n")).toBe(true);
+    expect(split.every(p => p.text.startsWith("🔴 Action needed\n"))).toBe(true);
     expect(split.length).toBe(3);
     expect(split.map((p) => p.marker)).toEqual([1, 2, 3].map((i) => `${eventMarker(long)} ${i}/3`));
     expect(split.map((p) => p.broadcast)).toEqual([true, false, false]);

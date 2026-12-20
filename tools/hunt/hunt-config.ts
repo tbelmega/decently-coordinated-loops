@@ -23,6 +23,7 @@ export interface HuntTrustedConfig {
 export interface HuntSlackConfig {
   /** Independent opt-in for the combined weekly channel report. */
   weekly?: boolean;
+  decisionRecipients?: string[];
   /** Channel ID, not its name. */
   channel: string;
   /** File holding the bot token, on the host the hunt runs on. */
@@ -135,7 +136,7 @@ function validateBlock(raw: unknown, label: string): HuntConfig {
   let slack: HuntSlackConfig | undefined;
   if (raw.slack !== undefined) {
     if (!isRecord(raw.slack)) throw new Error(`${label}.slack must be an object`);
-    rejectUnknownKeys(raw.slack, ["channel", "tokenFile", "weekly"], `${label}.slack`);
+    rejectUnknownKeys(raw.slack, ["channel", "tokenFile", "weekly", "decisionRecipients"], `${label}.slack`);
     const { channel, tokenFile, weekly } = raw.slack;
     if (weekly !== undefined && typeof weekly !== "boolean") throw new Error(`${label}.slack.weekly must be a boolean`);
     if (typeof channel !== "string" || !/^[CG][A-Z0-9]{6,}$/.test(channel)) {
@@ -145,6 +146,12 @@ function validateBlock(raw: unknown, label: string): HuntConfig {
       throw new Error(`${label}.slack.tokenFile must be an absolute or ~/ path`);
     }
     slack = { channel, tokenFile, ...(weekly === undefined ? {} : { weekly }) };
+    if (raw.slack.decisionRecipients !== undefined) {
+      slack.decisionRecipients = stringList(raw.slack.decisionRecipients, `${label}.slack.decisionRecipients`, []);
+      for (const [index, id] of slack.decisionRecipients.entries()) {
+        if (!/^[UW][A-Z0-9]{6,}$/.test(id)) throw new Error(`${label}.slack.decisionRecipients[${index}] is not a Slack user ID`);
+      }
+    }
   }
 
   const lenses = stringList(raw.lenses, `${label}.lenses`, [...HUNT_LENSES]);

@@ -394,6 +394,11 @@ day." Not: "Rescheduling does not invalidate the cached reminder payload."
 Only for a project with a `slack` block. Slack never holds up the hunt: when a call fails, note
 it in `--refs` and go on.
 
+The sender labels posts automatically. Do not add a label or a mention to the text.
+For questions and reminders only, optional `hunt.<project>.slack.decisionRecipients`
+lists Slack member IDs to ping. It grants no reply authority. Omit it or use an empty
+list for no pings. Update the controller and workers before adding this key.
+
 **Sending.** Write the text to a file with your file-writing tool, in the tone of Writing
 (without the `Filed by...` or `Posted by...` opening line: the Slack bot's own identity already
 names the sender), then `$SLACK post --text-file <file> --marker "<marker>"` (add `--thread

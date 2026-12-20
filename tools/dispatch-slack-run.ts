@@ -1,3 +1,4 @@
+import { attention } from "./notify/slack.ts";
 // Runs a central dispatch tick and then tells the owner in a Slack direct message what it
 // did. The tick is a child process, so a tick that crashes or hangs is reported too, and
 // nothing about Slack can change how it runs or its exit code.
@@ -246,7 +247,7 @@ export async function runTestMessage(deps: StatusDeps): Promise<number> {
     return 1;
   }
   try {
-    await client(deps, slack).post("Test from Central Dispatch: your status reports arrive here.");
+    await client(deps, slack).post(attention.info + "\nTest from Central Dispatch: your status reports arrive here.");
     deps.out("sent\n");
     return 0;
   } catch (failure) {

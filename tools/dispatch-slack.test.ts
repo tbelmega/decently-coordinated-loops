@@ -39,7 +39,7 @@ const HEAD = "*Central Dispatch, Mon 12:07 AM*";
 
 describe("buildStatus", () => {
   test("a run in which nothing happened is one line", () => {
-    expect(status()).toBe(`${HEAD}\nNothing changed, 2 jobs running.`);
+    expect(status()).toBe(`🔵 FYI\n${HEAD}\nNothing changed, 2 jobs running.`);
     expect(status({ output: "DISPATCHED=1 STARTED_THIS_TICK=0\n" })).toContain("1 job running.");
   });
 
@@ -61,6 +61,7 @@ describe("buildStatus", () => {
     });
     expect(text).toBe(
       [
+        "🟡 Decision needed",
         HEAD,
         "*Needs you*",
         "• Item B (your decision)",
@@ -93,17 +94,17 @@ describe("buildStatus", () => {
 
   test("a failed run says so with its errors", () => {
     expect(status({ exitCode: 1, output: "ERROR=could not bring the clone up to date: offline\n" })).toBe(
-      `${HEAD}\n*Run failed* (exit code 1)\n• could not bring the clone up to date: offline`,
+      `🔴 Action needed\n${HEAD}\n*Run failed* (exit code 1)\n• could not bring the clone up to date: offline`,
     );
     expect(status({ exitCode: 1, output: "TypeError: boom\n    at somewhere\n" })).toContain("• TypeError: boom");
   });
 
   test("a run stopped by the time limit says so", () => {
-    expect(status({ exitCode: 1, timedOut: true, output: "" })).toBe(`${HEAD}\n*Run failed* (stopped after 25 minutes)`);
+    expect(status({ exitCode: 1, timedOut: true, output: "" })).toBe(`🔴 Action needed\n${HEAD}\n*Run failed* (stopped after 25 minutes)`);
   });
 
   test("a paused dispatch says so in the heading", () => {
-    expect(status({ paused: true, output: "DISPATCHED=0 STARTED_THIS_TICK=0\n" })).toBe("*Central Dispatch, Mon 12:07 AM (paused)*\nNothing changed, 0 jobs running.");
+    expect(status({ paused: true, output: "DISPATCHED=0 STARTED_THIS_TICK=0\n" })).toBe("🔵 FYI\n*Central Dispatch, Mon 12:07 AM (paused)*\nNothing changed, 0 jobs running.");
   });
 
   test("a quiet run still names its problems", () => {
@@ -114,7 +115,7 @@ describe("buildStatus", () => {
       "DISPATCHED=1 STARTED_THIS_TICK=0",
     ].join("\n");
     expect(status({ output, items: { a: { title: "Item A", nextActor: "agent" } } })).toBe(
-      [HEAD, "Nothing changed, 1 job running.", "*Problems*", "• Item A: worker=worker-a: no answer", "• worker-b is unreachable", "• journal: not valid UTF-8"].join("\n"),
+      ["🔴 Action needed", HEAD, "Nothing changed, 1 job running.", "*Problems*", "• Item A: worker=worker-a: no answer", "• worker-b is unreachable", "• journal: not valid UTF-8"].join("\n"),
     );
   });
 
@@ -164,7 +165,7 @@ describe("buildStatus", () => {
 
   test("a run refused because another one holds the lock reports none of that one's work", () => {
     const text = status({ exitCode: 1, output: "ERROR=another sync, tick or pause holds the data repo lock\n", events: [ended("a", "advanced")] });
-    expect(text).toBe(`${HEAD}\n*Run failed* (exit code 1)\n• another sync, tick or pause holds the data repo lock`);
+    expect(text).toBe(`🔴 Action needed\n${HEAD}\n*Run failed* (exit code 1)\n• another sync, tick or pause holds the data repo lock`);
   });
 
   test("a failed run without a marked error shows the first thing it complained about", () => {
@@ -178,7 +179,7 @@ describe("buildStatus", () => {
 
   test("an interrupted run that needs the owner is listed once", () => {
     const text = status({ events: [ended("a", "interrupted", "merged", "blocked")], items: { a: { title: "Item A", nextActor: "owner", awaiting: "unblock" } } });
-    expect(text).toBe(`${HEAD}\n*Needs you*\n• Item A (to unblock it)`);
+    expect(text).toBe(`🔴 Action needed\n${HEAD}\n*Needs you*\n• Item A (to unblock it)`);
   });
 
   test("a long report is cut with a count of what is missing", () => {

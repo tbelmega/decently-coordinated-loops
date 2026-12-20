@@ -5,7 +5,7 @@ import { join } from "node:path";
 import type { SlackFetch } from "../notify/slack.ts";
 import { runHuntSlack } from "./hunt-slack-cli.ts";
 
-function setup(answers: unknown[], slack: boolean = true) {
+function setup(answers: unknown[], slack: boolean = true, decisionRecipients?: string[]) {
   const dataRepo = mkdtempSync(join(tmpdir(), "loops-hunt-slack-"));
   const tokenFile = join(dataRepo, "token");
   writeFileSync(tokenFile, "xoxb-1-secret", { mode: 0o600 });
@@ -19,7 +19,7 @@ function setup(answers: unknown[], slack: boolean = true) {
           lane: "hunt",
           issues: { github: "Org/app" },
           trusted: { slack: ["U0000001"] },
-          ...(slack ? { slack: { channel: "C0123456", tokenFile } } : {}),
+          ...(slack ? { slack: { channel: "C0123456", tokenFile, decisionRecipients } } : {}),
         },
       },
     }),
@@ -49,7 +49,27 @@ describe("cli-hunt-slack", () => {
   test("post sends the file's text with the marker as its last line and prints the timestamp", async () => {
     const { run, text, bodies } = setup([{ ok: true, ts: "1700000000.000100" }]);
     expect(await run("post", "--text-file", text("Hello\n\n"), "--marker", "hunt-status: t1")).toBe("1700000000.000100");
-    expect(bodies[0]!.get("text")).toBe("Hello\n\nhunt-status: t1");
+    expect(bodies[0]!.get("text")).toBe("🔵 FYI\nHello\n\nhunt-status: t1");
+  });
+
+  test("only questions and reminders ping the configured recipients, never text supplied by the author", async () => {
+    const { run, text, bodies } = setup(Array(4).fill({ ok: true, ts: "1700000000.000100" }), true, ["U0000002", "W0000003", "U0000002"]);
+    for (const kind of ["question", "reminder", "publication", "fix"]) {
+      await run("post", "--text-file", text("<@U0000001>"), "--marker", `hunt-${kind}: q`,
+        ...(["reminder", "fix"].includes(kind) ? ["--thread", "1700000000.000100"] : []));
+    }
+    expect(bodies.map(b => b.get("text"))).toEqual([
+      "🟡 Decision needed <@U0000002> <@W0000003>\n&lt;@U0000001&gt;\n\nhunt-question: q",
+      "🟡 Decision needed <@U0000002> <@W0000003>\n&lt;@U0000001&gt;\n\nhunt-reminder: q",
+      "🔵 FYI\n&lt;@U0000001&gt;\n\nhunt-publication: q",
+      "🟢 Resolved\n&lt;@U0000001&gt;\n\nhunt-fix: q",
+    ]);
+  });
+
+  test("refuses a malformed recipient before sending", async () => {
+    const { run, text, bodies } = setup([], true, ["U0000002><!channel"]);
+    await expect(run("post", "--text-file", text("x"), "--marker", "hunt-question: q")).rejects.toThrow("Slack user ID");
+    expect(bodies).toEqual([]);
   });
 
   test("post refuses a marker that could not be found again", async () => {
@@ -104,7 +124,7 @@ describe("cli-hunt-slack", () => {
     ]);
     expect(await run("day", "--date", "2026-12-06")).toBe("1700000000.000300");
     expect(bodies).toHaveLength(5);
-    expect(bodies[2]!.get("text")).toBe("Bug hunt log - 2026-12-06\n\nhunt-day: 2026-12-06");
+    expect(bodies[2]!.get("text")).toBe("🔵 FYI\nBug hunt log - 2026-12-06\n\nhunt-day: 2026-12-06");
     expect(bodies[2]!.get("thread_ts")).toBeNull();
   });
 

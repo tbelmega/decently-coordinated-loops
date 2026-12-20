@@ -1,3 +1,4 @@
+import { attention } from "../notify/slack.ts";
 // The pipeline watch's decisions for one project, from the parsed status, the watch state file
 // (`pipeline/<project>.json`) and the board. Pure: the dispatch tick reads, calls planWatch, and
 // writes what it returns.
@@ -397,8 +398,10 @@ export interface EventPart {
  * each ending with a marker that finds it again. Only the first hand-off part is broadcast. */
 export function eventParts(event: WatchEvent): EventPart[] {
   const marker = event.marker ?? eventMarker(event);
+  const label = event.event === "handoff" ? attention.action
+    : event.event === "resolved" || event.event === "fixed" ? attention.resolved : attention.info;
   return splitParts(redact(event.text ?? `${event.event}: ${event.slug}`), marker).map((text, index) => ({
-    text,
+    text: label + "\n" + text,
     marker: text.split("\n").at(-1)!,
     broadcast: event.event === "handoff" && index === 0,
   }));

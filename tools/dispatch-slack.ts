@@ -1,3 +1,4 @@
+import { attention } from "./notify/slack.ts";
 // The status message central dispatch sends its owner after a run: what the run's journal
 // events and output say, in plain words. Pure: dispatch-slack-run.ts runs the tick and sends.
 import type { ClaimedEvent, JournalEvent, OutcomeEvent } from "./dispatch-journal.ts";
@@ -137,8 +138,10 @@ export function buildStatus(input: StatusInput): string {
   };
   const outcomes = events.filter((event): event is OutcomeEvent => event.event === "outcome");
 
+  let decision = false;
   for (const event of outcomes) {
     const item = input.item(event.slug);
+    if (item?.nextActor === "owner" && (item.awaiting === "decide" || item.awaiting === "approve")) decision = true;
     if (item?.nextActor === "owner") list(event.slug, "Needs you", `${name(event.slug)} (${AWAITED[item.awaiting ?? ""] ?? "your turn"})`);
   }
   for (const event of outcomes) {
@@ -183,7 +186,9 @@ export function buildStatus(input: StatusInput): string {
 
   const time = input.start.toLocaleString("en-US", { weekday: "short", hour: "numeric", minute: "2-digit", timeZone: input.timeZone }).replace(/ /g, " ");
   const paused = input.paused ? " (paused)" : "";
-  const result: string[] = [`*Central Dispatch, ${time}${paused}*`];
+  const label = decision ? attention.decision
+    : failed || sections.get("Needs you")!.length || sections.get("Problems")!.length ? attention.action : attention.info;
+  const result: string[] = [`${label}\n*Central Dispatch, ${time}${paused}*`];
   if (failed) {
     result.push(`*Run failed* (${input.timedOut ? `stopped after ${RUN_LIMIT_MINUTES} minutes` : `exit code ${input.exitCode}`})`);
     result.push(...errors.map((error) => `• ${error}`));
