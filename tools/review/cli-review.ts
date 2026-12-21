@@ -1553,8 +1553,6 @@ async function startReview(options: StartOptions): Promise<void> {
           ...(fileCoverage === "reported" ? {coverageAsReported: true} : {}),
         };
         const needsEvidence = getReviewer(planned.reviewer).needsEvidence;
-        const prompt = reviewPrompt({...promptInput, worktreeReview: needsEvidence});
-        dumpReviewPrompt(options.item, pendingEpoch, pendingLogicalRound, planned.pass, prompt);
         const passStarted = Date.now();
         const ranges = [
           `${passManifest.baseSha}..${passManifest.headSha}`,
@@ -1572,6 +1570,11 @@ async function startReview(options: StartOptions): Promise<void> {
                 return [{revision: round.headSha, path: finding.file, required}];
               })),
             ) : undefined;
+        const prompt = reviewPrompt({
+          ...promptInput, worktreeReview: needsEvidence,
+          contextDocuments: evidence?.contextDocuments ?? context.documents,
+        });
+        dumpReviewPrompt(options.item, pendingEpoch, pendingLogicalRound, planned.pass, prompt);
         const requiredObligations = classify
           ? obligations.map(({findingId, type}) => ({findingId, type}))
           : [];

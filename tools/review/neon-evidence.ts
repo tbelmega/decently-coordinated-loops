@@ -11,6 +11,7 @@ export type PreparedEvidence =
       readonly kind: "code";
       readonly paths: readonly string[];
       readonly text: string;
+      readonly contextDocuments: ReviewContextDocument[];
       readonly tracked: ReadonlySet<string>;
     };
 
@@ -95,7 +96,7 @@ export function codeEvidence(
   // Findings may cite a document by its manifest name or its absolute
   // snapshot path. Bind both to the same verified content before accepting it.
   const contextDigests = new Map<string, string>();
-  documents.forEach((doc, index) => {
+  const contextDocuments = documents.map((doc, index) => {
     const reference = manifest.contextReferences[index];
     const path = relative(cwd, doc.path);
     if (
@@ -118,6 +119,10 @@ export function codeEvidence(
         throw new Error("Antigravity ambiguous context snapshot");
       contextDigests.set(name, reference.digest);
     }
+    // Only project documents were verified against the exact head above.
+    return path.startsWith("../") ? doc : {
+      ...doc, content: "Read the complete committed document with git show " + JSON.stringify(manifest.headSha + ":" + path),
+    };
   });
   // Let the reviewer inspect changes with Git. Inlining even just the changed
   // blobs can exhaust the request budget before the first tool call.
@@ -155,7 +160,10 @@ export function codeEvidence(
   const text = JSON.stringify({
     ranges,
     historical,
-    sources: [...sources.values()],
+    // Keep small snapshots inline. For large sets retain every revision and
+    // path so the reviewer can retrieve the exact blobs without prompt clipping.
+    sources: [...sources.values()].map(({revisions, path, text}) =>
+      bytes > 32768 ? {revisions, path} : {revisions, path, text}),
   });
   if (Buffer.byteLength(text) > limit) throw new Error("Antigravity evidence exceeds input limit");
   // A rename source or a deleted caller may exist only at an earlier
@@ -164,5 +172,5 @@ export function codeEvidence(
   for (const revision of revisions) {
     for (const path of trees.get(revision)!.keys()) tracked.add(path);
   }
-  return {kind: "code", paths, text, tracked};
+  return {kind: "code", paths, text, tracked, contextDocuments};
 }

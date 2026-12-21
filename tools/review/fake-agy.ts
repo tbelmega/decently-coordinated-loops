@@ -46,6 +46,7 @@ if (code) {
     step("ACTIVE");
     if(mode!=="missing-result") step("DONE");
   }
+  if (mode==="contract" && (!content.includes("coverage.callsites") || !content.includes("path:line") || content.indexOf("PRIVATE") > content.indexOf("COMMITTED_CHANGES="))) process.exit(29);
   if (mode==="endpoints") calls.push("before.ts:1", "gone.ts:1");
   if (mode==="dirty") fs.writeFileSync("unexpected.txt","unexpected");
 }

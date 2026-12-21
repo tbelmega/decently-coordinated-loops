@@ -78,6 +78,8 @@ test("worktree review reads unchanged callers directly and retains committed cha
   writeFileSync(join(cwd, "AGENTS.md"), "bound rules");
   symlinkSync("other.ts", join(cwd, "link"));
   writeFileSync(join(cwd, "before.ts"), "export const renamed = true;");
+  const largeSpec = "spec line\n".repeat(25000);
+  writeFileSync(join(cwd, "plan.md"), largeSpec);
   const baseSha = commit();
   writeFileSync(join(cwd, "gone.ts"), "export const deletedSource = true;");
   const priorHead = commit();
@@ -111,6 +113,18 @@ test("worktree review reads unchanged callers directly and retains committed cha
   expect(evidence.text).not.toContain("other.ts");
   writeFileSync(join(cwd, "other.ts"), "computeTotal(); // caller\n");
   const request = {cwd, model: neon, ranges: [range], evidence, prompt: "PRIVATE"};
+  const reference = {label: "spec", path: "plan.md", digest: createHash("sha256").update(largeSpec).digest("hex")};
+  const spec = {label: "spec", path: join(cwd, "plan.md"), content: largeSpec};
+  const compact = codeEvidence(cwd, [range], {...manifest, contextReferences: [reference]}, [], [spec]);
+  expect(compact.text.length).toBeLessThan(4096);
+  expect(compact.text).toContain("plan.md");
+  expect(compact.contextDocuments[0].content).toContain(headSha + ":plan.md");
+  await runNeon(fakeAgy("contract"), {...request, evidence: compact}, {});
+  await expect(runNeon(fakeAgy("outside"), request, {})).rejects.toThrow(/coverage.callsites/);
+  await expect(runNeon(fakeAgy("missing-result"), request, {})).rejects.toThrow(/unfinished tool/);
+  await expect(runNeon(fakeAgy("tool-error"), request, {})).rejects.toThrow(/tool event/);
+  await expect(runNeon(fakeAgy("denied"), request, {})).rejects.toThrow(/denied action/);
+  await expect(runNeon(fakeAgy(), {...request, prompt: "é".repeat(100000)}, {})).rejects.toThrow(/prompt budget/);
   const success = await runNeon(fakeAgy("read"), request, {});
   expect(success.review).toMatchObject({coverage: {callsites: ["other.ts"]}});
   expect((await runNeon(fakeAgy("line"), request, {})).review).toMatchObject({
@@ -170,6 +184,7 @@ test("worktree review reads unchanged callers directly and retains committed cha
     const scoped = {...manifest, contextReferences: [{label, path, digest}]};
     const obligation = {revision: priorHead, path, required: true};
     const supplied = codeEvidence(cwd, [range], scoped, [], [doc], dataRepo, [obligation]);
+    expect(supplied.contextDocuments).toEqual([doc]);
     expect(supplied.paths).toContain(path);
     expect(supplied.paths).toContain(doc.path);
     expect(JSON.parse(supplied.text).historical).toEqual([
