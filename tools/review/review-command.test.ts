@@ -4567,6 +4567,62 @@ describe("Contributor routing", () => {
         .map((line) => JSON.parse(line));
     return {run, calls, config, path, model, repository, data, fake};
   }
+  function primaryProject() {
+    const f = publicProject();
+    git(f.repository, ["update-ref", "-d", "refs/remotes/origin/master"]);
+    writeFileSync(f.path, readFileSync(f.path, "utf8") + "private-value");
+    const project = TEST_IDENTITIES.projects.household;
+    const review = {alternatives: [{when: {model: "writer"}, reviewer: "claude", model: "backup", effort: "medium"}]};
+    writeFileSync(join(f.data, "loops.json"), JSON.stringify({
+      projects: {[project]: {repo: f.repository, contributorPrimary: f.model, review}},
+      review: {auditPasses: ["diff"]},
+    }));
+    return f;
+  }
+
+  test("an opted-in local tree goes to Contributor without tracker or ambient data", () => {
+    const f = primaryProject();
+    const result = f.run({LIMIT_PASS: "none"});
+    expect(result.stderr).toBe("");
+    expect(result.status).toBe(0);
+    expect(f.calls().map(c => c.model)).toEqual([f.model]);
+    const [call] = f.calls();
+    for (const secret of [f.data, f.repository, "private-value"]) expect(JSON.stringify(call)).not.toContain(secret);
+    expect(call.files.sort()).toEqual(["base.txt", "change.txt", "public.md"]);
+    expect(call.args).toContain("--standalone");
+  });
+
+  test("unavailable Contributor switches once to Claude with the original private context", () => {
+    const f = primaryProject();
+    writeFileSync(f.fake.fail, "");
+    const result = f.run({LIMIT_PASS: "none"});
+    expect(result.stderr).toBe("");
+    expect(result.status).toBe(0);
+    expect(f.calls().map(c => c.model)).toEqual([f.model, "backup"]);
+    expect(f.calls()[1].prompt).toContain("private-value");
+    expect(runStatus(f.repository, "public-pass").stdout).toContain("REVIEW_STATUS=passed");
+  });
+
+  test("a failed backup stays on Claude on retry, without a second Contributor call", () => {
+    const f = primaryProject();
+    writeFileSync(f.fake.fail, "");
+    expect(f.run().status).toBe(1);
+    expect(f.run({LIMIT_PASS: "none"}).status).toBe(0);
+    expect(f.calls().map(c => c.model)).toEqual([f.model, "backup", "backup"]);
+    const pass = readItemLedger(f.repository, "public-pass").rounds[0].routing.finalPasses[0];
+    expect(pass).toMatchObject({reviewer: "claude", effort: "medium",
+      switchedFrom: {reviewer: "opencode", reason: "contributor_unavailable"}});
+  });
+
+  test("unsafe Contributor snapshot uses only the configured fallback", () => {
+    const f = primaryProject();
+    symlinkSync(f.path, join(f.repository, "link"));
+    git(f.repository, ["add", "link"]);
+    git(f.repository, ["commit", "-qm", "Add link"]);
+    expect(f.run({LIMIT_PASS: "none"}).status).toBe(0);
+    expect(f.calls().map(c => c.model)).toEqual(["backup"]);
+  });
+
   test("only the public snapshot and portable context reach the opted-in model", () => {
     const f = publicProject();
     const result = f.run();

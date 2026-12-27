@@ -26,7 +26,7 @@ const draft = prompt.split("DRAFT_REVIEW_INPUT\n")[1];
 const input = JSON.parse(draft ? draft.split("\n")[0] : prompt.split("AUDIT_INPUT=")[1].split("\n")[0]);
 const model = args[args.indexOf(primary ? "--model" : "-m")+1];
 const log = import.meta.dir + "/calls";
-appendFileSync(log, JSON.stringify({model, pass: input.pass, args:args.slice(0,6), files:readdirSync("."), prompt, ambient:process.env.PRIVATE_MARKER})+"\n");
+appendFileSync(log, JSON.stringify({model, pass: input.pass, args:args.slice(0,primary ? 6 : 10), files:readdirSync("."), prompt, ambient:process.env.PRIVATE_MARKER})+"\n");
 if (primary && (!process.env.LIMIT_PASS || process.env.LIMIT_PASS === input.pass)) {
   console.log(JSON.stringify({type:"result",subtype:"success",is_error:true,api_error_status:429,
     api_error_type:"rate_limit_error",api_error_origin:"first_party",api_error:"usage_limit_reached",

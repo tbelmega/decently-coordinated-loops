@@ -13,7 +13,7 @@ interface Snapshot {
   diffs: RangeDiff[];
 }
 
-function snapshot(cwd: string, branch: string, input: ReviewPromptInput, ranges: string[]): Snapshot {
+function snapshot(cwd: string, branch: string, input: ReviewPromptInput, ranges: string[], committedOnly: boolean): Snapshot {
   const git = (args: string[], stdin?: string) =>
     execFileSync("git", ["--no-replace-objects", ...args], {
       cwd,
@@ -23,7 +23,7 @@ function snapshot(cwd: string, branch: string, input: ReviewPromptInput, ranges:
     });
   const tree = (ref: string) => git(["ls-tree", "-rz", ref, "--"]).toString().split("\0").filter(Boolean);
   const published = new Set<string>();
-  for (const record of tree("refs/remotes/origin/" + branch)) {
+  for (const record of tree(committedOnly ? input.manifest.headSha : "refs/remotes/origin/" + branch)) {
     const blob = /^100(?:644|755) blob ([a-f0-9]+)\t/.exec(record);
     if (blob) published.add(blob[1]);
   }
@@ -35,7 +35,10 @@ function snapshot(cwd: string, branch: string, input: ReviewPromptInput, ranges:
       .digest("hex");
     if (!published.has(hash)) throw new Error("unpublished context");
   }
-  const contextDocuments = input.contextDocuments.map((doc) => {
+  // Consent covers the committed project, never its private tracker. A linked
+  // spec must still match a committed blob, even in a repository without origin.
+  const include = (doc: {label: string}) => !committedOnly || doc.label !== "item";
+  const contextDocuments = input.contextDocuments.filter(include).map((doc) => {
     requirePublished(doc.content);
     return {...doc, path: doc.label + ".md"};
   });
@@ -86,7 +89,7 @@ function snapshot(cwd: string, branch: string, input: ReviewPromptInput, ranges:
     manifest: {
       ...manifest,
       metadataPaths: undefined,
-      contextReferences: manifest.contextReferences.map((ref) => ({...ref, path: ref.label + ".md"})),
+      contextReferences: manifest.contextReferences.filter(include).map((ref) => ({...ref, path: ref.label + ".md"})),
     },
   });
   return {prompt, files, diffs};
@@ -99,10 +102,11 @@ export function preparePublicReview(
   ranges: string[],
   model: string,
   effort?: string,
+  committedOnly = false,
 ): PreparedReview | undefined {
   let root: string | undefined;
   try {
-    const view = snapshot(cwd, branch, input, ranges);
+    const view = snapshot(cwd, branch, input, ranges, committedOnly);
     root = mkdtempSync(join(tmpdir(), "public-review-"));
     const workspace = join(root, "source");
     const home = join(root, "home");

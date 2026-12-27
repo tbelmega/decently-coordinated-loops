@@ -34,6 +34,9 @@ export interface ProjectConfig {
    * merged over it field by field (see `resolveReviewConfig`). Omit to use the global
    * policy unchanged. */
   review?: ReviewConfig;
+  /** Explicit consent to review this project's committed tree and diff with Contributor.
+   * The project's single Claude alternative supplies both the selector and the fallback. */
+  contributorPrimary?: string;
   /** Per-project limit for agent instruction files (`agents-length.ts`). Omit to use the
    * global `agentsDoc` block. */
   agentsDoc?: AgentsDocConfig;
@@ -305,6 +308,16 @@ function validateProjects(
       throw new Error(`projects.${name}.lifecycle must be one of ${projectLifecycles.join(", ")}`);
     }
     if (project?.review !== undefined) validateReviewConfig(project.review, `projects.${name}.review`);
+    if (project?.contributorPrimary !== undefined) {
+      const routes = project.review?.alternatives;
+      const backup = routes?.[0];
+      if (!project.repo || typeof project.contributorPrimary !== "string" ||
+          !/^opencode-go\/[a-z0-9][a-z0-9.-]*-contributor$/.test(project.contributorPrimary) ||
+          routes?.length !== 1 || backup?.reviewer !== "claude" || !backup.model ||
+          backup.personas || backup.onQuotaExhausted) {
+        throw new Error(`projects.${name}.contributorPrimary requires a Go Contributor model, repository and one plain Claude alternative`);
+      }
+    }
   }
   return projects;
 }
@@ -340,6 +353,13 @@ export function resolveReviewConfig(
   if (override.model !== undefined) merged.model = override.model;
   if (override.effort !== undefined) merged.effort = override.effort;
   if (override.alternatives !== undefined) merged.alternatives = override.alternatives;
+  if (entry?.contributorPrimary) {
+    const backup = override.alternatives![0]!;
+    merged.alternatives = [{
+      when: backup.when, reviewer: "opencode", model: entry.contributorPrimary,
+      onQuotaExhausted: {reviewer: "claude", model: backup.model!, ...(backup.effort ? {effort: backup.effort} : {})},
+    }];
+  }
   if (override.maxRounds !== undefined) merged.maxRounds = override.maxRounds;
   if (override.metadataPaths !== undefined) merged.metadataPaths = override.metadataPaths;
   if (override.classes !== undefined) merged.classes = override.classes;

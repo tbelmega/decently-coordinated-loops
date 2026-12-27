@@ -151,6 +151,22 @@ The isolated reviewer reads only materialized committed files and prepared diffs
 portable context labels, a fresh home and only the Go account. A pinned Contributor pass
 fails if no longer eligible. There is no third attempt or automatic billing change.
 
+## Contributor as the first reviewer
+
+Only with explicit consent for training on the project's committed tree and proposed
+diffs, set `projects.<id>.contributorPrimary` to the exact
+`opencode-go/<model>-contributor` ID. Set that project's `review.alternatives` to
+one Claude entry with a model and optional effort, without persona overrides or
+another fallback. Its `when` selects which implementations use Contributor first.
+Removing the project field restores the Claude route. Older clients use Claude.
+
+This opt-in works without a remote. The isolated view omits the tracker item and
+its reference. Supplementary inputs must match committed blobs at the reviewed
+head. Drafts, unsafe snapshots, missing credentials and failed Contributor calls
+use the configured Claude reviewer once in the same round. The private reviewer
+receives the original context. A rejected verdict during coverage validation still
+fails the attempt. Explicit pins get no automatic switch.
+
 ## Change classes and policy authority
 
 Classes waive eligible findings, never files or whole review ranges. With no configured

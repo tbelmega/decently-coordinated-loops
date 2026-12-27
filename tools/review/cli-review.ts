@@ -1588,7 +1588,13 @@ async function startReview(options: StartOptions): Promise<void> {
           const [project, entry] = projects[0];
           if (project !== options.authority?.project) return undefined;
           const current = resolveReviewConfig(config, project);
-          const consent = matchReviewerAlternative(current.alternatives ?? [], identity)?.alternative.onQuotaExhausted?.contributor;
+          const route = matchReviewerAlternative(current.alternatives ?? [], identity)?.alternative;
+          if (entry.contributorPrimary === model && route?.model === model && route.reviewer === "opencode" &&
+              planned.onQuotaExhausted?.reviewer === "claude") {
+            return preparePublicReview(repository, entry.integrationBranch ?? config.integrationBranch,
+              promptInput, ranges, model, planned.effort, true);
+          }
+          const consent = route?.onQuotaExhausted?.contributor;
           if (!consent || consent.model !== model || !consent.projects.includes(project)) return undefined;
           const saved = planned.onQuotaExhausted?.contributor;
           if (saved && !saved.projects.includes(project)) return undefined;

@@ -14,12 +14,14 @@ export async function invokePass(
   preparePublic?: (model: string) => PreparedReview | undefined,
   fallbackRequest?: () => ReviewRequest,
 ): Promise<ReviewerInvocation> {
-  if (contributorModel(pass.model)) {
-    const prepared = pass.reviewer === "opencode" && preparePublic?.(pass.model!);
-    if (!prepared) throw new Error("Contributor selection lacks a verified public review context");
-    return prepared();
-  }
-  const invokePrimary = () => getReviewer(pass.reviewer).invoke({...request, model: pass.model, effort: pass.effort});
+  const invokePrimary = async () => {
+    if (contributorModel(pass.model)) {
+      const prepared = pass.reviewer === "opencode" && preparePublic?.(pass.model!);
+      if (!prepared) throw new Error("Contributor selection lacks a verified public review context");
+      return prepared();
+    }
+    return getReviewer(pass.reviewer).invoke({...request, model: pass.model, effort: pass.effort});
+  };
   try {
     try {
       return await invokePrimary();
@@ -31,9 +33,12 @@ export async function invokePass(
     }
   } catch (error) {
     const fallback = pass.onQuotaExhausted;
-    if (pass.reviewer !== "antigravity" && pass.reviewer !== "claude") throw error;
-    if (!fallback || !quotaPair(pass.reviewer, fallback.reviewer)) throw error;
-    const reason = error instanceof SubscriptionExhausted ? "usage_limit_reached"
+    if (pass.reviewer !== "antigravity" && pass.reviewer !== "claude" && pass.reviewer !== "opencode") throw error;
+    if (!fallback || !quotaPair(pass.reviewer, fallback.reviewer, pass.model)) throw error;
+    // A missing isolated view, unavailable model or failed Contributor call can
+    // use the private reviewer. Verdict validation still happens outside this catch.
+    const reason = pass.reviewer === "opencode" ? "contributor_unavailable"
+      : error instanceof SubscriptionExhausted ? "usage_limit_reached"
       : pass.reviewer === "antigravity" && error instanceof UnsupportedReviewPlatform ? "unsupported_platform"
       : pass.reviewer === "antigravity" && error instanceof AntigravityReviewTimeout ? "consecutive_timeouts"
       : pass.reviewer === "antigravity" && error instanceof AntigravityLoginUnavailable ? "login_unavailable"

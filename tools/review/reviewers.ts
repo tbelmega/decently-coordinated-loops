@@ -639,7 +639,7 @@ export function openCodeReviewEnv(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
  * Never load the normal working directory, extra user config or other profiles. */
 export async function invokePublicOpenCode(request: ReviewRequest, diffs: RangeDiff[], env: NodeJS.ProcessEnv): Promise<ReviewerInvocation> {
   const prompt = promptWithSchema(promptWithRangeDiffs(request.prompt, diffs), request.requiredObligations);
-  return parseOpenCodeEvents(await runCaptured(resolveBin(opencode), buildOpenCodeArgs(request),
+  return parseOpenCodeEvents(await runCaptured(resolveBin(opencode), [...buildOpenCodeArgs(request), "--standalone"],
     request.cwd, "opencode", prompt, openCodeReviewEnv(env)));
 }
 

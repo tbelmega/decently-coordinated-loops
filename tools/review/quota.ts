@@ -1,8 +1,9 @@
-/** Fallback invariants: only Claude -> OpenCode and Antigravity -> Claude;
+/** Fallback invariants: Claude -> OpenCode and Antigravity or Contributor -> Claude;
  * final persona reviewers determine eligibility; saved evidence preserves the pair;
  * a switch is single-use and explicit selections never acquire eligibility. */
-export function quotaPair(source: string, target: string): boolean {
-  return (source === "claude" && target === "opencode") || (source === "antigravity" && target === "claude");
+export function quotaPair(source: string, target: string, model?: string): boolean {
+  return (source === "opencode" && contributorModel(model) && target === "claude") ||
+    (source === "claude" && target === "opencode") || (source === "antigravity" && target === "claude");
 }
 export interface OpenCodeTarget {
   reviewer: "opencode";
@@ -19,10 +20,10 @@ export interface QuotaFallback {
 export interface QuotaEvidence {
   onQuotaExhausted?: QuotaFallback;
   switchedFrom?: {
-    reviewer: "claude" | "antigravity";
+    reviewer: "claude" | "antigravity" | "opencode";
     model?: string;
     effort?: string;
-    reason: "usage_limit_reached" | "unsupported_platform" | "login_unavailable" | "consecutive_timeouts";
+    reason: "contributor_unavailable" | "usage_limit_reached" | "unsupported_platform" | "login_unavailable" | "consecutive_timeouts";
     destination: "default" | "public";
   };
 }
@@ -92,9 +93,13 @@ export function quotaEvidence(input: Record<string, unknown>): QuotaEvidence {
   if (source !== undefined) {
     if (
       !object(source) ||
-      !((source.reviewer === "claude" && input.reviewer === "opencode") ||
-        (source.reviewer === "antigravity" && input.reviewer === "claude" && source.destination === "default")) ||
-      (source.reason !== "usage_limit_reached" && !((source.reason === "unsupported_platform" || source.reason === "login_unavailable" || source.reason === "consecutive_timeouts") && source.reviewer === "antigravity")) ||
+      !(source.reviewer === "opencode"
+        ? input.reviewer === "claude" && typeof source.model === "string" && contributorModel(source.model) &&
+          source.destination === "default" && source.reason === "contributor_unavailable"
+        : (source.reviewer === "claude" && input.reviewer === "opencode" && source.reason === "usage_limit_reached") ||
+          (source.reviewer === "antigravity" && input.reviewer === "claude" && source.destination === "default" &&
+            (source.reason === "usage_limit_reached" || source.reason === "unsupported_platform" ||
+             source.reason === "login_unavailable" || source.reason === "consecutive_timeouts"))) ||
       input.onQuotaExhausted !== undefined ||
       (source.destination !== "public" && source.destination !== "default") ||
       (source.model !== undefined && typeof source.model !== "string") ||
@@ -103,8 +108,8 @@ export function quotaEvidence(input: Record<string, unknown>): QuotaEvidence {
       throw new Error("invalid quota switch evidence");
     return {
       switchedFrom: {
-        reviewer: source.reviewer as "claude" | "antigravity",
-        reason: source.reason,
+        reviewer: source.reviewer as "claude" | "antigravity" | "opencode",
+        reason: source.reason as NonNullable<QuotaEvidence["switchedFrom"]>["reason"],
         destination: source.destination,
         ...(source.model ? {model: source.model} : {}),
         ...(source.effort ? {effort: source.effort} : {}),
@@ -113,7 +118,7 @@ export function quotaEvidence(input: Record<string, unknown>): QuotaEvidence {
   }
   if (input.onQuotaExhausted === undefined) return {};
   const fallback = parseQuota(input.onQuotaExhausted, "saved quota fallback");
-  if (!quotaPair(String(input.reviewer), fallback.reviewer)) throw new Error("invalid quota eligibility");
+  if (!quotaPair(String(input.reviewer), fallback.reviewer, typeof input.model === "string" ? input.model : undefined)) throw new Error("invalid quota eligibility");
   return {onQuotaExhausted: fallback};
 }
 

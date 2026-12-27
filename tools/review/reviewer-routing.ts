@@ -136,7 +136,8 @@ export function planReviewerPasses(input: {
     }
     return {
       pass: pass.pass,
-      ...(pass.onQuotaExhausted && quotaPair(reviewer, pass.onQuotaExhausted.reviewer) && !Object.values(input.explicit).some(Boolean)
+      ...(pass.switchedFrom && !Object.values(input.explicit).some(Boolean) ? {switchedFrom: pass.switchedFrom} : {}),
+      ...(pass.onQuotaExhausted && quotaPair(reviewer, pass.onQuotaExhausted.reviewer, model) && !Object.values(input.explicit).some(Boolean)
         ? {onQuotaExhausted: pass.onQuotaExhausted} : {}),
       reviewer,
       ...(model ? {model} : {}),
