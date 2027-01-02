@@ -1,3 +1,5 @@
+import {neonPromptBudget} from "./review/antigravity.ts";
+import {appendProduct} from "./review/product-context.ts";
 import {execFileSync} from "node:child_process";
 import {TEST_IDENTITIES} from "./test-identities.ts";
 import {test, expect} from "bun:test";
@@ -84,4 +86,31 @@ test("review pins private pages independently and filters parents before inherit
     pages: [],
     omitted: true,
   });
+});
+
+test("product context leaves space for indexed evidence and skips only pages that do not fit", () => {
+  const root = mkdtempSync(join(tmpdir(), "graph-"));
+  writeFileSync(join(root, "big.md"), "x".repeat(30000));
+  writeFileSync(join(root, "small.md"), "Keep focus");
+  const content = "## Product context\n- Capability: [one](big.md)\n- Capability: [two](small.md)";
+  const product = resolveProduct({path: join(root, "spec.md"), content}, root);
+  const budget = neonPromptBudget({
+    kind: "code",
+    text: "a".repeat(40000),
+    paths: [],
+    tracked: new Set(),
+    contextDocuments: [],
+  });
+  expect(budget).toBeLessThan(120000);
+  const prompt = appendProduct("y".repeat(95000), product, [], false, budget);
+  expect(prompt).toContain("Keep focus");
+  expect(prompt.length).toBeLessThan(120000);
+});
+
+test("product context reports malformed typed links once", () => {
+  const source = {
+    path: join(tmpdir(), "spec.md"),
+    content: "## Product context\n- Capability: [Queue](area.md) extra",
+  };
+  expect(resolveProduct(source, tmpdir()).omitted).toBe(true);
 });

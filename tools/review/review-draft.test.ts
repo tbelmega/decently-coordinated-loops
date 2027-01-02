@@ -623,3 +623,21 @@ test("product context drift is visible but does not stale a draft", () => {
   expect(status).toContain("DRAFT_REVIEW_STATUS=reviewed");
   expect(status).toContain("PRODUCT_CONTEXT_CHANGED");
 });
+
+test("product pages leave room for prior draft findings on the second round", () => {
+  const f = fixture();
+  let text = "## Product context\n";
+  for (let index = 0; index < 4; index++) {
+    text += "- Capability: [area](" + index + ".md)\n";
+    writeFileSync(join(f.repository,index+".md"),"a".repeat(30000));
+  }
+  writeFileSync(f.draft,text);
+  expect(start(f,[],{FAKE_DRAFT_FINDINGS:JSON.stringify([{...finding(),evidence:"b".repeat(20000)}])}).status).toBe(0);
+  const result = start(f,["--reviewer","claude","--max-rounds","2","--authorization","owner approved another draft round"]);
+  expect(result.status,result.stderr).toBe(0);
+  const second = JSON.parse(readFileSync(f.recordPath,"utf8")).attempts[1];
+  expect(second.product.omitted).toBe(true);
+  expect(second.productBudget).toBeGreaterThan(60000);
+  expect(second.productBudget).toBeLessThan(90000);
+  expect(second.product.pages).toHaveLength(2);
+});

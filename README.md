@@ -62,9 +62,10 @@ There is none. You don't need any.
 ## Two layers
 
 - **This repo (shared, public):** the operating guide every agent session loads
-  (`guide/OPERATING-GUIDE.md`), the workflow contract as seven agent skills
+  (`guide/OPERATING-GUIDE.md`), the workflow skills
   (`loops-board`, `loops-queues`, `loops-pickup`, `loops-dispatch`, `loops-review`,
-  `loops-setup`, `loops-hunt`), the board tools,
+  `loops-setup`, `loops-hunt`), optional attended [product discovery](skills/product-discovery/SKILL.md)
+  and [product context for specs](skills/spec/description-graph.md), the board tools,
   seed templates, and the installer. Update with `git pull` + `./install.sh`.
 - **Your data repo (private, one per user):** the board, items, queues, project
   registry, and your local policy in `HOUSE-RULES.md` (model roster, review

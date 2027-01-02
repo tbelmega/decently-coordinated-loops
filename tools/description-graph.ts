@@ -29,7 +29,7 @@ interface Options {
 }
 const pageLimit = 32 * 1024;
 
-function* links(text: string): Generator<Edge> {
+function* links(text: string): Generator<Edge | undefined> {
   let active = false,
     fence = "";
   for (const line of text.split(/\r?\n/)) {
@@ -45,6 +45,7 @@ function* links(text: string): Generator<Edge> {
     if (/^ {0,3}#{1,6}\s/.test(line)) active = line.trim() === "## Product context";
     if (!active) continue;
     const match = /^- (Capability|Value proposition): (?:\[[^\]]+\]\(([^)]+)\)|`([^`]+)`)\s*$/.exec(line);
+    if (!match && /^- (Capability|Value proposition):/.test(line)) yield undefined;
     if (match) yield {role: match[1] as Edge["role"], target: match[2] ?? match[3], project: !!match[3]};
   }
 }
@@ -92,6 +93,10 @@ export function resolveProduct(source: Document, repository: string, options: Op
     dataHead: string | undefined;
   function visit(doc: Document, inherited: boolean) {
     for (const edge of links(doc.content)) {
+      if (!edge) {
+        result.omitted = true;
+        continue;
+      }
       if (inherited && edge.role !== "Value proposition") continue;
       if (++attempts > 256) {
         result.omitted = true;

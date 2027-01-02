@@ -34,7 +34,7 @@ Illustrative section in a spec or converted page:
 Repeat either bullet as needed. Use plain relative Markdown paths within
 the same approved root, percent-encoding spaces or parentheses. For an external
 spec referring to the product, use a project-relative code span instead, for
-example ``- Capability: `docs/features/queue.md``. Never infer a repository
+example `` - Capability: `docs/features/queue.md` ``. Never infer a repository
 from link text. A capability links its values in the same way.
 
 From the installed DCL checkout run

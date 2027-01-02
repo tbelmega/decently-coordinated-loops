@@ -16,22 +16,29 @@ export function reviewProduct(
 export type ProductEvidence = Omit<ProductContext["pages"][number], "content">[];
 
 // Some reviewers take one argv string. Reserve space for the required prompt first.
-export function appendProduct(prompt: string, product: ProductContext, record: ProductEvidence, portable = false) {
+export function appendProduct(
+  prompt: string,
+  product: ProductContext,
+  record: ProductEvidence,
+  portable = false,
+  limit = 126 * 1024,
+) {
   let omitted = product.omitted;
   for (const page of product.pages) {
     const {content, ...ref} = page;
     const path = portable ? "product-" + (record.length + 1) + ".md" : ref.path;
     const line = "\nPRODUCT_CONTEXT " + JSON.stringify({roles: ref.roles, path, content});
-    if (Buffer.byteLength(prompt) + Buffer.byteLength(line) > 126 * 1024) {
+    if (Buffer.byteLength(prompt) + Buffer.byteLength(line) > limit) {
       omitted = true;
-      break;
+      continue;
     }
     prompt += line;
     record.push({...ref, path});
   }
   if (omitted) {
     console.error("Some optional product context was omitted.");
-    if (Buffer.byteLength(prompt) < 127 * 1024) prompt += "\nSome optional product context was omitted.";
+    const warning = "\nSome optional product context was omitted.";
+    if (Buffer.byteLength(prompt + warning) <= limit) prompt += warning;
   }
   return prompt;
 }

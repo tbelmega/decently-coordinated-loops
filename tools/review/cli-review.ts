@@ -90,7 +90,8 @@ import {
 import { acquireReviewLock } from "./review-lock.ts";
 import { writeFileAtomically } from "./atomic-write.ts";
 import {codeEvidence} from "./neon-evidence.ts";
-import { getReviewer, isReviewerId, reviewerIds, type Reviewer } from "./reviewers.ts";
+import {neonPromptBudget} from "./antigravity.ts";
+import { promptWithSchema, getReviewer, isReviewerId, reviewerIds, type Reviewer } from "./reviewers.ts";
 import {
   bindImplementerIdentity,
   matchReviewerAlternative,
@@ -1578,11 +1579,15 @@ async function startReview(options: StartOptions): Promise<void> {
           ...promptInput, worktreeReview: needsEvidence,
           contextDocuments: evidence?.contextDocuments ?? context.documents,
         });
-        dumpReviewPrompt(options.item, pendingEpoch, pendingLogicalRound, planned.pass, basePrompt);
-        const prompt = appendProduct(basePrompt, product, privateRefs);
         const requiredObligations = classify
           ? obligations.map(({findingId, type}) => ({findingId, type}))
           : [];
+        const ceiling = evidence ? neonPromptBudget(evidence) :
+          planned.reviewer === "cursor" ? 126 * 1024 - Buffer.byteLength(promptWithSchema("",requiredObligations)) : 126 * 1024;
+        const prompt = appendProduct(basePrompt, product, privateRefs, false, ceiling);
+        // Never dump private additions for an isolated Contributor request.
+        dumpReviewPrompt(options.item, pendingEpoch, pendingLogicalRound, planned.pass,
+          planned.model?.endsWith("-contributor") ? basePrompt : prompt);
         const invocation = await invokePass(planned, {prompt, cwd: repository, ranges, evidence, requiredObligations}, model => {
           if (!options.dataRepo || shadowPlanned.includes(planned)) return undefined;
           const config = loadConfig(options.dataRepo);
