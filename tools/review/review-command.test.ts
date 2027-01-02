@@ -4372,6 +4372,27 @@ describe("subscription exhaustion", () => {
     const ledger = () => readItemLedger(repository, "quota");
     return {repository, data, fake, run, ledger, config};
   }
+  test("Claude switches to indexed Neon only on subscription exhaustion or logged out", () => {
+    const route = {...quotaRoute,onQuotaExhausted:{reviewer:"antigravity",model:neon}};
+    const logout = {api_error:"no_credential",terminal_reason:"api_error",api_error_status:null,
+      api_error_type:null,api_error_origin:null};
+    for (const [fields, reason] of [[{},"usage_limit_reached"],[logout,"login_unavailable"]] as const) {
+      const {run, config, ledger,repository} = setup();
+      config(route);
+      const result = run({AGY_BIN:fakeAgy("contract"), ERROR_FIELDS:JSON.stringify(fields)});
+      expect(result.status,result.stderr).toBe(0);
+      expect(ledger().rounds[0].routing.finalPasses[0]).toMatchObject({
+        reviewer:"antigravity",model:neon,effort:"high",switchedFrom:{reviewer:"claude",reason},
+      });
+      expect(runStatus(repository,"quota").stdout).toContain("REVIEW_STATUS=passed");
+    }
+    for(const fields of [{api_error:"rate_limit_error"},{...logout,api_error:"other"}, {...logout,api_error_status:401}]) {
+      const {run, config} = setup();
+      config(route);
+      expect(run({AGY_BIN:fakeAgy(), ERROR_FIELDS:JSON.stringify(fields)}).status).toBe(1);
+    }
+  });
+
   test("Neon quota fallback renders ordinary Claude repository instructions", () => {
     const {run, config, fake, ledger} = setup();
     config({when: {model: "writer"}, reviewer: "antigravity", model: neon,

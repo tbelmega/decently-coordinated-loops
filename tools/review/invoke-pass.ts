@@ -1,4 +1,4 @@
-import {AntigravityReviewTimeout, AntigravityLoginUnavailable, getReviewer, UnsupportedReviewPlatform, SubscriptionExhausted, type ReviewerInvocation, type ReviewRequest} from "./reviewers.ts";
+import {ClaudeLoggedOut, AntigravityReviewTimeout, AntigravityLoginUnavailable, getReviewer, UnsupportedReviewPlatform, SubscriptionExhausted, type ReviewerInvocation, type ReviewRequest} from "./reviewers.ts";
 import {contributorModel, quotaPair} from "./quota.ts";
 import type {ReviewPassSelection} from "./reviewer-routing.ts";
 
@@ -38,6 +38,7 @@ export async function invokePass(
     // A missing isolated view, unavailable model or failed Contributor call can
     // use the private reviewer. Verdict validation still happens outside this catch.
     const reason = pass.reviewer === "opencode" ? "contributor_unavailable"
+      : pass.reviewer === "claude" && fallback.reviewer === "antigravity" && error instanceof ClaudeLoggedOut ? "login_unavailable"
       : error instanceof SubscriptionExhausted ? "usage_limit_reached"
       : pass.reviewer === "antigravity" && error instanceof UnsupportedReviewPlatform ? "unsupported_platform"
       : pass.reviewer === "antigravity" && error instanceof AntigravityReviewTimeout ? "consecutive_timeouts"
@@ -62,7 +63,7 @@ export async function invokePass(
     delete pass.onQuotaExhausted;
     pass.reviewer = target.reviewer;
     pass.model = target.model;
-    pass.effort = target.effort;
+    pass.effort = getReviewer(target.reviewer).resolveEffort?.(target.model, target.effort) ?? target.effort;
     try {
       return await (prepared
         ? prepared()

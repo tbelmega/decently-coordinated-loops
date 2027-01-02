@@ -1562,8 +1562,7 @@ async function startReview(options: StartOptions): Promise<void> {
           ...(remediationRange ? [`${remediationRange.baseSha}..${remediationRange.headSha}`] : []),
           ...(baseDeltaRange ? [`${baseDeltaRange.baseSha}..${baseDeltaRange.headSha}`] : []),
         ];
-        const evidence = needsEvidence
-          ? codeEvidence(
+        const indexedEvidence = () => codeEvidence(
               repository, ranges, passManifest,
               obligations.flatMap(obligation => obligation.doc ? [obligation.doc] : []),
               context.documents, options.dataRepo,
@@ -1572,7 +1571,8 @@ async function startReview(options: StartOptions): Promise<void> {
                 if (!finding.file || (!required && !liveRounds(ledger).includes(round))) return [];
                 return [{revision: round.headSha, path: finding.file, required}];
               })),
-            ) : undefined;
+            );
+        const evidence = needsEvidence ? indexedEvidence() : undefined;
         const privateRefs: ProductEvidence = [];
         const publicRefs: ProductEvidence = [];
         const basePrompt = reviewPrompt({
@@ -1612,6 +1612,14 @@ async function startReview(options: StartOptions): Promise<void> {
           return preparePublicReview(repository, entry.integrationBranch ?? config.integrationBranch, promptInput, ranges, model, effort, false, publicRefs);
         }, () => {
           privateRefs.length = 0;
+          // invokePass has already switched the selection. Construct indexed
+          // evidence lazily so an unavailable fallback cannot break Claude.
+          if (planned.reviewer === "antigravity") {
+            const indexed = indexedEvidence();
+            const background = reviewPrompt({...promptInput, worktreeReview:true, contextDocuments:indexed.contextDocuments});
+            return {cwd:repository, ranges, requiredObligations, evidence:indexed,
+              prompt:appendProduct(background, product, privateRefs, false, neonPromptBudget(indexed))};
+          }
           return {cwd: repository, ranges, requiredObligations,
             prompt: appendProduct(reviewPrompt(promptInput), product, privateRefs)};
         });
@@ -1623,7 +1631,7 @@ async function startReview(options: StartOptions): Promise<void> {
         };
         const headAfterPass = git(["-C", repository, "rev-parse", "--verify", "HEAD^{commit}"]);
         if (headAfterPass !== headSha) throw new Error("HEAD changed during review; result is invalid");
-        if (needsEvidence && dirtyOutsideReviewEvidence(repository))
+        if ((needsEvidence || planned.reviewer === "antigravity") && dirtyOutsideReviewEvidence(repository))
           throw new Error("Working tree changed during review; result is invalid");
         const result = parseReviewPass(
           invocation.review,

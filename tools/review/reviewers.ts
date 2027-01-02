@@ -116,6 +116,18 @@ export class SubscriptionExhausted extends Error {
   constructor(provider = "Claude") { super(`${provider} subscription quota exhausted (usage_limit_reached)`); }
 }
 
+export class ClaudeLoggedOut extends Error {
+  constructor() {super("Claude is not logged in");}
+}
+
+function loggedOut(value: unknown): boolean {
+  if (typeof value !== "object" || !value) return false;
+  const record = value as Record<string,unknown>;
+  return record.type === "result" && record.subtype === "success" && record.is_error === true &&
+    record.terminal_reason === "api_error" && record.api_error === "no_credential" &&
+    record.api_error_status === null && record.structured_output === undefined;
+}
+
 function exhausted(value: unknown): boolean {
   if (typeof value !== "object" || !value) return false;
   const result = value as Record<string, unknown>;
@@ -132,6 +144,7 @@ export function parseClaudeOutput(stdout: string): ReviewerInvocation {
   const envelope = JSON.parse(stdout);
   if (envelope && typeof envelope === "object") {
     const record = envelope as Record<string, unknown>;
+    if (loggedOut(record)) throw new ClaudeLoggedOut();
     if (exhausted(record)) throw new SubscriptionExhausted();
     if (record.is_error) throw new Error(`claude review reported an error: ${String(record.result ?? "")}`);
     const tokens = usageTokens(record.usage);
@@ -377,6 +390,10 @@ function runCaptured(
         let envelope: unknown;
         try { envelope = JSON.parse(Buffer.concat(chunks).toString("utf8")); }
         catch { /* Malformed output retains the ordinary exit failure. */ }
+        if (loggedOut(envelope)) {
+          rejectPromise(new ClaudeLoggedOut());
+          return;
+        }
         if (exhausted(envelope)) {
           rejectPromise(new SubscriptionExhausted());
           return;

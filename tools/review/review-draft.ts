@@ -426,7 +426,7 @@ export async function runDraftCommand(command: string, args: string[], resolvePo
       for (const pass of attempt.planned) {
         const prompt = render(pass, budget >= 32 ? attempt.product : undefined);
         const invocation = await invokePass(pass, {prompt, cwd: repository,
-          evidence: getReviewer(pass.reviewer).needsEvidence ? {kind:"draft",paths:coverage.files.map(file=>file.path)} : undefined});
+          evidence: getReviewer(pass.reviewer).needsEvidence || pass.onQuotaExhausted?.reviewer === "antigravity" ? {kind:"draft",paths:coverage.files.map(file=>file.path)} : undefined});
         attempt.passes.push({...pass, result: parseReviewPass(invocation.review, pass.pass, manifest(attempt.draft, attempt.intent), [], draftPassOptions)});
         combined(attempt);
         await save(record, directory);

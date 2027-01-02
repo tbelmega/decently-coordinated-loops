@@ -128,8 +128,18 @@ Antigravity provider diagnostic explicitly reporting usage-limit exhaustion, can
 Antigravity alternatives may use a Claude `onQuotaExhausted` tuple with optional `personas`
 model and effort overrides. An explicit Antigravity sign-in failure also uses that
 configured Claude fallback and records `login_unavailable`. This does not grant
-fallback to pinned reviewers or to a Claude login failure. Generic rate limits
-do not authorize that switch.
+fallback to pinned reviewers. Generic rate limits do not authorize a switch.
+
+For inherited Claude alternatives, set global `review.claudeFallback` to
+`{"reviewer":"antigravity","model":"gemini-4-neon-high"}` to opt into a single
+Neon fallback. A project alternatives list replaces inherited routes. An explicit
+route fallback takes precedence. Older readers keep the Claude primary and ignore
+the new global field. Upgrade the runner before relying on automatic fallback.
+An individual Claude alternative may instead use the same target directly in
+`onQuotaExhausted` on updated readers. Only confirmed subscription exhaustion
+or the structured Claude CLI logged-out result (`no_credential`) can switch
+Claude to Neon. Login failure cannot switch Claude to OpenCode. On platforms
+without Neon support the fallback cannot complete the review.
 Separately, on macOS, an unpinned Antigravity selection uses its configured Claude fallback because
 the Neon adapter requires Linux; switch evidence records `unsupported_platform`. Generic throttling, invalid output and coverage failures still fail.
 An eligible Antigravity pass retries one timed-out review immediately with the same inputs.

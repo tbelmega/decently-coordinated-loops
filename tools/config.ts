@@ -169,6 +169,8 @@ export interface ReviewAlternativeConfig {
 /** Local code-review adapter selection. Empty (no `reviewer`) means review is not
  * activated for this instance; `bun run setup` offers to fill it in. */
 export interface ReviewConfig {
+  /** Global default for inherited Claude alternatives. Legacy readers keep the primary. */
+  claudeFallback?: {reviewer:"antigravity"; model:string; effort?:string};
   /** Which bundled reviewer adapter to drive: one of `reviewerIds`. */
   reviewer?: string;
   /** Optional model id override; omit to use the reviewer CLI's own default. */
@@ -346,7 +348,12 @@ export function resolveReviewConfig(
   // authorized at `start` by the owner-approved spec) beats the project's own.
   const profileName =
     profileOverride === null ? undefined : profileOverride ?? override?.profile ?? config.review.profile;
-  const base = profileName !== undefined ? applyReviewProfile(config.review, profileName) : config.review;
+  let base = profileName !== undefined ? applyReviewProfile(config.review, profileName) : config.review;
+  if (!override?.alternatives && base.claudeFallback && base.alternatives) {
+    const fallback = parseQuota(base.claudeFallback, "review.claudeFallback");
+    base = {...base, alternatives:base.alternatives.map(route =>
+      route.reviewer === "claude" && !route.onQuotaExhausted ? {...route,onQuotaExhausted:fallback} : route)};
+  }
   if (!override) return base;
   const merged: ReviewConfig = { ...base };
   if (override.reviewer !== undefined) merged.reviewer = override.reviewer;
@@ -555,7 +562,7 @@ function validateReviewAlternatives(alternatives: unknown, label: string): void 
       const fallback = parseQuota(candidate.onQuotaExhausted, `${path}.onQuotaExhausted`);
       if (![candidate.reviewer, ...Object.values(candidate.personas ?? {}).map(persona => typeof persona === "object" && persona !== null && "reviewer" in persona ? persona.reviewer : candidate.reviewer)]
           .some(reviewer => quotaPair(String(reviewer), fallback.reviewer)))
-        throw new Error(`${path}: quota fallback must route Antigravity to Claude or Claude to OpenCode`);
+        throw new Error(`${path}: quota fallback must route Antigravity to Claude or Claude to OpenCode or Antigravity`);
     }
     if (candidate.personas !== undefined) validateReviewAlternativePersonas(candidate.personas, `${path}.personas`);
   }
@@ -609,6 +616,9 @@ function validateReviewConfig(review: ReviewConfig, label = "review"): ReviewCon
   if (review.effort !== undefined && (typeof review.effort !== "string" || review.effort.trim() === "")) {
     throw new Error(`${label}.effort must be a non-empty string`);
   }
+  if (review.claudeFallback !== undefined &&
+      (label !== "review" || parseQuota(review.claudeFallback, "review.claudeFallback").reviewer !== "antigravity"))
+    throw new Error("review.claudeFallback requires a global Antigravity target");
   if (review.alternatives !== undefined) {
     validateReviewAlternatives(review.alternatives, `${label}.alternatives`);
   }

@@ -1,9 +1,9 @@
-/** Fallback invariants: Claude -> OpenCode and Antigravity or Contributor -> Claude;
+/** Fallback invariants: Claude -> OpenCode or Antigravity and Antigravity or Contributor -> Claude;
  * final persona reviewers determine eligibility; saved evidence preserves the pair;
  * a switch is single-use and explicit selections never acquire eligibility. */
 export function quotaPair(source: string, target: string, model?: string): boolean {
   return (source === "opencode" && contributorModel(model) && target === "claude") ||
-    (source === "claude" && target === "opencode") || (source === "antigravity" && target === "claude");
+    (source === "claude" && (target === "opencode" || target === "antigravity")) || (source === "antigravity" && target === "claude");
 }
 export interface OpenCodeTarget {
   reviewer: "opencode";
@@ -11,7 +11,7 @@ export interface OpenCodeTarget {
   effort?: string;
 }
 export interface QuotaFallback {
-  reviewer: "opencode" | "claude";
+  reviewer: "opencode" | "claude" | "antigravity";
   model: string;
   effort?: string;
   personas?: Record<string, {model: string; effort?: string}>;
@@ -51,6 +51,13 @@ export function parseQuota(value: unknown, path: string): QuotaFallback {
       throw new Error(`${path}: invalid ${publicOnly ? "Contributor" : "default"} OpenCode Go fallback`);
     }
     return {reviewer: "opencode", model: input.model, ...(input.effort ? {effort: input.effort} : {})};
+  }
+  if (object(value) && value.reviewer === "antigravity") {
+    const effort = typeof value.model === "string" && /^gemini-4-neon-(low|medium|high|xhigh)$/.exec(value.model)?.[1];
+    if (!effort || typeof value.model !== "string" || (value.effort !== undefined && value.effort !== effort) ||
+        Object.keys(value).some(key => !["reviewer","model","effort"].includes(key)))
+      throw new Error(`${path}: invalid Antigravity fallback`);
+    return {reviewer:"antigravity", model:value.model, effort};
   }
   if (object(value) && value.reviewer === "claude") {
     const tuple = (entry: unknown): {model: string; effort?: string} => {
@@ -97,6 +104,8 @@ export function quotaEvidence(input: Record<string, unknown>): QuotaEvidence {
         ? input.reviewer === "claude" && typeof source.model === "string" && contributorModel(source.model) &&
           source.destination === "default" && source.reason === "contributor_unavailable"
         : (source.reviewer === "claude" && input.reviewer === "opencode" && source.reason === "usage_limit_reached") ||
+          (source.reviewer === "claude" && input.reviewer === "antigravity" && source.destination === "default" &&
+            (source.reason === "usage_limit_reached" || source.reason === "login_unavailable")) ||
           (source.reviewer === "antigravity" && input.reviewer === "claude" && source.destination === "default" &&
             (source.reason === "usage_limit_reached" || source.reason === "unsupported_platform" ||
              source.reason === "login_unavailable" || source.reason === "consecutive_timeouts"))) ||

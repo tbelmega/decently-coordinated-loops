@@ -641,3 +641,15 @@ test("product pages leave room for prior draft findings on the second round", ()
   expect(second.productBudget).toBeLessThan(90000);
   expect(second.product.pages).toHaveLength(2);
 });
+
+test("inherited Claude fallback gives Neon isolated draft evidence", () => {
+  const fake = quotaFixture();
+  const f = fixture({alternatives:[{when:{model:"writer"}, reviewer:"claude", model:"primary"}],
+    claudeFallback:{reviewer:"antigravity",model:neon},auditPasses:["diff"]});
+  const result = start(f,["--implementer-model","writer"],{...fake.env,AGY_BIN:fakeAgy()});
+  expect(result.status,result.stderr).toBe(0);
+  expect(completedAttempts(f)[0].planned).toMatchObject([
+    {reviewer:"antigravity",model:neon,switchedFrom:{reviewer:"claude",reason:"usage_limit_reached"}},
+  ]);
+  expect(f.run("draft-status").stdout).toContain("DRAFT_REVIEW_STATUS=reviewed");
+});

@@ -920,3 +920,28 @@ describe("trackers", () => {
     }
   });
 });
+
+test("global Claude fallback stays on inherited alternatives", () => {
+  const root = tempRoot();
+  const project = TEST_IDENTITIES.projects.household;
+  const primary = {when:{model:"gpt-"}, reviewer:"claude", model:"primary"} as const;
+  const fallback = {reviewer:"antigravity", model:"gemini-4-neon-high"} as const;
+  const override = {...primary, model:"other"};
+  const read = (claudeFallback: unknown) => {
+    writeFileSync(join(root,"loops.json"),JSON.stringify({
+      projects:{[project]:{repo:"~/project",review:{alternatives:[override]}}},
+      review:{alternatives:[primary],claudeFallback},
+    }));
+    return loadConfig(root);
+  };
+  try {
+    const config = read(fallback);
+    expect(resolveReviewConfig(config).alternatives?.[0]?.onQuotaExhausted).toEqual({...fallback,effort:"high"});
+    expect(resolveReviewConfig(config,project).alternatives).toEqual([override]);
+    expect(config.review.alternatives).toEqual([primary]);
+    expect(() => read({...fallback,effort:"low"})).toThrow();
+    expect(() => read({...fallback,model:"unknown"})).toThrow();
+  } finally {
+    rmSync(root,{recursive:true,force:true});
+  }
+});
