@@ -19,6 +19,12 @@ outside the change's scope. Never hand-edit ledger JSON or finding text; the CLI
 Situational procedures live in `references/` next to this file. Each is named below at the
 event that calls for it; load it then.
 
+Consider concrete user impact alongside the agreed commitments. Product context
+informs judgment but cannot expand scope. Keep new ideas advisory. Check the
+[conversion safeguards](../spec/description-graph.md#finalization-and-conversion)
+before a project retires a spec. A change in optional context alone does not
+require another round.
+
 ## Draft specification finalization
 
 When the owner asks to finalize or review a draft spec, read

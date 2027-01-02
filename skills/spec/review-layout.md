@@ -10,7 +10,7 @@ Status: Draft - not for implementation
 # <Topic>
 
 ## Review summary
-<!-- Write last. State what this builds and what it deliberately does not do. -->
+<!-- Write last. Lead with who benefits and how. State what this builds and what it deliberately does not do. -->
 
 ## Decisions and assumptions requiring review
 <!-- Include agent-made judgments, their rationale, and reversibility. -->
@@ -27,6 +27,8 @@ Status: Draft - not for implementation
 ## Risks and failure modes
 
 ## Acceptance criteria and high-level workflow
+
+<!-- Retain any selected links under their own Product context heading. -->
 
 ## Implementation detail
 <!-- Architecture, placement, data flow, errors, testing, and other implementer detail. -->

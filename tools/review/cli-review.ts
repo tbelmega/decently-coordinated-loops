@@ -100,6 +100,7 @@ import {
   type ReviewPassSelection,
   type ReviewRoutingEvidence,
 } from "./reviewer-routing.ts";
+import {appendProduct, reviewProduct, type ProductEvidence} from "./product-context.ts";
 import { reviewPrompt, type ReviewContextDocument } from "./review-prompt.ts";
 import {
   evaluateReviewStatus,
@@ -1527,6 +1528,7 @@ async function startReview(options: StartOptions): Promise<void> {
             finding.disposition?.kind === "rejected" &&
             (finding.priority === "P0" || finding.priority === "P1"),
         );
+      const product = reviewProduct(context.documents, repository, headSha, options.dataRepo);
       const runPlannedPass = async (
         planned: ReviewPassSelection,
         passManifest: ReviewManifest,
@@ -1570,11 +1572,14 @@ async function startReview(options: StartOptions): Promise<void> {
                 return [{revision: round.headSha, path: finding.file, required}];
               })),
             ) : undefined;
-        const prompt = reviewPrompt({
+        const privateRefs: ProductEvidence = [];
+        const publicRefs: ProductEvidence = [];
+        const basePrompt = reviewPrompt({
           ...promptInput, worktreeReview: needsEvidence,
           contextDocuments: evidence?.contextDocuments ?? context.documents,
         });
-        dumpReviewPrompt(options.item, pendingEpoch, pendingLogicalRound, planned.pass, prompt);
+        dumpReviewPrompt(options.item, pendingEpoch, pendingLogicalRound, planned.pass, basePrompt);
+        const prompt = appendProduct(basePrompt, product, privateRefs);
         const requiredObligations = classify
           ? obligations.map(({findingId, type}) => ({findingId, type}))
           : [];
@@ -1592,16 +1597,22 @@ async function startReview(options: StartOptions): Promise<void> {
           if (entry.contributorPrimary === model && route?.model === model && route.reviewer === "opencode" &&
               planned.onQuotaExhausted?.reviewer === "claude") {
             return preparePublicReview(repository, entry.integrationBranch ?? config.integrationBranch,
-              promptInput, ranges, model, planned.effort, true);
+              promptInput, ranges, model, planned.effort, true, publicRefs);
           }
           const consent = route?.onQuotaExhausted?.contributor;
           if (!consent || consent.model !== model || !consent.projects.includes(project)) return undefined;
           const saved = planned.onQuotaExhausted?.contributor;
           if (saved && !saved.projects.includes(project)) return undefined;
           const effort = saved ? saved.effort : planned.effort;
-          return preparePublicReview(repository, entry.integrationBranch ?? config.integrationBranch, promptInput, ranges, model, effort);
-        }, () => ({cwd: repository, ranges, requiredObligations, prompt: reviewPrompt(promptInput)}));
+          return preparePublicReview(repository, entry.integrationBranch ?? config.integrationBranch, promptInput, ranges, model, effort, false, publicRefs);
+        }, () => {
+          privateRefs.length = 0;
+          return {cwd: repository, ranges, requiredObligations,
+            prompt: appendProduct(reviewPrompt(promptInput), product, privateRefs)};
+        });
+        const pages = planned.reviewer === "opencode" && planned.model?.endsWith("-contributor") ? publicRefs : privateRefs;
         const stats: ReviewPassStats = {
+          ...(pages.length ? {product:pages} : {}),
           elapsedMs: Date.now() - passStarted,
           ...(invocation.tokens ? {tokens: invocation.tokens} : {}),
         };
@@ -1694,6 +1705,7 @@ async function startReview(options: StartOptions): Promise<void> {
                 summary: outcome.value.result.summary,
                 coverage: outcome.value.result.coverage,
                 elapsedMs: outcome.value.stats.elapsedMs,
+                ...(outcome.value.stats.product ? {product:outcome.value.stats.product} : {}),
                 ...(outcome.value.stats.tokens ? {tokens: outcome.value.stats.tokens} : {}),
                 ...(planned.model ? {model: planned.model} : {}),
                 ...(planned.effort ? {effort: planned.effort} : {}),
@@ -1782,6 +1794,7 @@ async function startReview(options: StartOptions): Promise<void> {
             summary: result.summary,
             coverage: result.coverage,
             ...(passStats[index] ? {elapsedMs: passStats[index].elapsedMs} : {}),
+            ...(passStats[index]?.product ? {product:passStats[index].product} : {}),
             ...(passStats[index]?.tokens ? {tokens: passStats[index].tokens} : {}),
             ...(selections[index]?.model ? {model: selections[index].model} : {}),
             ...(selections[index]?.effort ? {effort: selections[index].effort} : {}),

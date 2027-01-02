@@ -607,3 +607,19 @@ test("leaving a pinned Neon draft requires a new model and clears saved effort",
   const saved = JSON.parse(readFileSync(f.recordPath,"utf8")).attempts.at(-1);
   expect(saved.planned).toEqual([{pass:"diff",reviewer:"codex",model:"replacement"}]);
 });
+
+test("product context drift is visible but does not stale a draft", () => {
+  const f = fixture();
+  writeFileSync(f.draft, "## Product context\n- Capability: [Queue](queue.md)");
+  const page = join(f.repository, "queue.md");
+  writeFileSync(page, "Keep focus");
+  const log = join(f.repository, "draft-context.log");
+  expect(start(f,[],{FAKE_DRAFT_LOG:log}).status).toBe(0);
+  expect(JSON.parse(readFileSync(log,"utf8").split("\n")[0]).product.pages[0].content).toBe("Keep focus");
+  expect(f.run("draft-status").stdout).not.toContain("PRODUCT_CONTEXT_CHANGED");
+  expect(JSON.parse(readFileSync(f.recordPath,"utf8")).attempts[0].product.pages[0].content).toBe("Keep focus");
+  writeFileSync(page, "New intent");
+  const status = f.run("draft-status").stdout;
+  expect(status).toContain("DRAFT_REVIEW_STATUS=reviewed");
+  expect(status).toContain("PRODUCT_CONTEXT_CHANGED");
+});

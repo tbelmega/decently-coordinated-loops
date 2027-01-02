@@ -115,6 +115,7 @@ export interface ReviewMetrics {
 
 /** Per-pass invocation stats the round runner measured around each reviewer call. */
 export interface ReviewPassStats {
+  product?: import("./product-context.ts").ProductEvidence;
   elapsedMs: number;
   tokens?: {input?: number; output?: number; total?: number};
 }

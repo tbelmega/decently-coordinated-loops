@@ -132,6 +132,11 @@ if none exists).
 
 ## 4. Execute
 
+Read linked product context using [the shared lookup](../spec/description-graph.md#linking-and-reading).
+Use it for open choices inside scope. Raise material conflicts without treating
+aspirations as obligations. Before retiring a spec follow the
+[conversion safeguards](../spec/description-graph.md#finalization-and-conversion).
+
 - Resolve or create the target checkout under the project's rules, record its absolute
   path as `execution.worktree`, and push that update **before writing implementation
   code**. Update it if work moves; keep it until the checkout can be reaped or the item is

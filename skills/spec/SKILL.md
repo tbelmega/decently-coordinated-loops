@@ -13,7 +13,7 @@ details, and volunteer the design thinking the user didn't ask for. The role is 
 partner, not requirements secretary.
 
 **Gate:** once spec work has started for a piece of work, no implementation (no code, no
-scaffolding, no file changes beyond the spec itself) until the user has approved the design.
+scaffolding, no file changes except the spec and requested product pages) until the user has approved the design.
 Work the user requests outside a spec session follows the operating guide, not this
 gate.
 
@@ -22,6 +22,10 @@ granularity. A small feature is a handful of questions and a one-screen spec, re
 pass. The spec file itself is never skipped.
 
 ## The Process
+
+At the start, follow [Choosing context](description-graph.md#choosing-context).
+Read selected context before settling the design. One spec can stand alone.
+The owner may choose to define product context first, before the draft.
 
 1. **Understand the context:** files, docs, recent commits. For unfamiliar territory, dispatch a
    subagent with the research skill and link its note from the spec, so discovered constraints
@@ -84,6 +88,9 @@ pass. The spec file itself is never skipped.
      finalization or approval.
 8. **Finalize and gate** when the user asks for it, once the direction is settled; run no
    independent review loop during exploratory drafting.
+   Before the final read-through apply [the product context update rule](description-graph.md#finalization-and-conversion).
+   Keep selected links in the spec and handoff. No extra approval stage.
+
    1. Ask every remaining material question directly, with a recommendation, and update the
       draft. Decide low-impact, reversible points yourself and label them as agent decisions
       so the user can object.
@@ -134,7 +141,9 @@ as detailed as the implementer needs.
 
 ## What the Spec Covers
 
-Purpose and acceptance criteria the implementing agent can test against. Architecture and
+Lead with the intended outcome for the user. Define success precisely enough to
+verify independently. Criteria are binding but leave room for judgment within
+scope. Use the form that clarifies the behavior, with no prescribed test sequence. Architecture and
 placement: existing modules touched, new vs modified files, seams created, patterns to follow.
 Data flow, error handling, testing. Record rejected alternatives with their rationale; rejecting
 an approach does not prohibit its outcome. Classify features removed during dialogue by the

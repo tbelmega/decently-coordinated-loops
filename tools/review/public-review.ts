@@ -1,3 +1,4 @@
+import {appendProduct, reviewProduct, type ProductEvidence} from "./product-context.ts";
 import {execFileSync} from "node:child_process";
 import {createHash} from "node:crypto";
 import {mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from "node:fs";
@@ -13,7 +14,7 @@ interface Snapshot {
   diffs: RangeDiff[];
 }
 
-function snapshot(cwd: string, branch: string, input: ReviewPromptInput, ranges: string[], committedOnly: boolean): Snapshot {
+function snapshot(cwd: string, branch: string, input: ReviewPromptInput, ranges: string[], committedOnly: boolean, evidence: ProductEvidence): Snapshot {
   const git = (args: string[], stdin?: string) =>
     execFileSync("git", ["--no-replace-objects", ...args], {
       cwd,
@@ -92,7 +93,13 @@ function snapshot(cwd: string, branch: string, input: ReviewPromptInput, ranges:
       contextReferences: manifest.contextReferences.filter(include).map((ref) => ({...ref, path: ref.label + ".md"})),
     },
   });
-  return {prompt, files, diffs};
+  // Resolve anew from the permitted spec only. Never follow a private parent
+  // and then export its selection of otherwise public children.
+  const product = reviewProduct(input.contextDocuments.filter(include), cwd, manifest.headSha, undefined, text => {
+    requirePublished(text);
+    return true;
+  });
+  return {prompt:appendProduct(prompt,product,evidence,true), files, diffs};
 }
 
 export function preparePublicReview(
@@ -103,10 +110,11 @@ export function preparePublicReview(
   model: string,
   effort?: string,
   committedOnly = false,
+  evidence: ProductEvidence = [],
 ): PreparedReview | undefined {
   let root: string | undefined;
   try {
-    const view = snapshot(cwd, branch, input, ranges, committedOnly);
+    const view = snapshot(cwd, branch, input, ranges, committedOnly, evidence);
     root = mkdtempSync(join(tmpdir(), "public-review-"));
     const workspace = join(root, "source");
     const home = join(root, "home");

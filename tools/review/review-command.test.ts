@@ -4580,6 +4580,44 @@ describe("Contributor routing", () => {
     return f;
   }
 
+  test("Contributor receives committed product context without private tracker context", () => {
+    const f = primaryProject();
+    writeFileSync(f.path, readFileSync(f.path, "utf8").replace("state: in-progress", "state: in-progress\nlinks:\n  spec: public.md"));
+    writeFileSync(join(f.repository,"public.md"), "## Approved commitments\nPreserve focus\n## Product context\n- Capability: [Queue](queue.md)");
+    writeFileSync(join(f.repository,"queue.md"), "Minimize interruptions");
+    git(f.repository, ["add","public.md","queue.md"]);
+    git(f.repository, ["commit","-qm","Describe queue"]);
+    expect(f.run({LIMIT_PASS:"none"}).status).toBe(0);
+    const [call] = f.calls();
+    expect(call.model).toBe(f.model);
+    expect(call.prompt).toContain("Minimize interruptions");
+    expect(call.prompt).toContain('PRODUCT_CONTEXT {"roles":["Capability"],"path":"product-1.md","content":"Minimize interruptions"}');
+    const refs = readItemLedger(f.repository, "public-pass").rounds[0].audit.passes[0].product;
+    expect(refs[0].path).toBe("product-1.md");
+    expect(refs[0].content).toBeUndefined();
+    expect(call.prompt).toContain("Preserve focus");
+    expect(call.prompt).not.toContain("private-value");
+  });
+
+  test("public review does not inherit product selections from an unpublished parent", () => {
+    const f = publicProject();
+    const item = readFileSync(f.path,"utf8").replace("state: in-progress", "state: in-progress\nlinks:\n  spec: spec.md");
+    writeFileSync(f.path,item);
+    writeFileSync(join(f.repository,"public.md"),item);
+    writeFileSync(join(f.repository,"spec.md"),"## Product context\n- Capability: [Queue](queue.md)");
+    writeFileSync(join(f.repository,"benefit.md"),"Reduce noise");
+    git(f.repository, ["add","public.md","spec.md","benefit.md"]);
+    git(f.repository, ["commit","-qm","Publish approved source"]);
+    git(f.repository, ["update-ref","refs/remotes/origin/master","HEAD"]);
+    writeFileSync(join(f.repository,"queue.md"),"## Product context\n- Value proposition: [Value](benefit.md)");
+    git(f.repository, ["add","queue.md"]);
+    git(f.repository, ["commit","-qm","Document the area locally"]);
+    expect(f.run().status).toBe(0);
+    const call = f.calls().find(c => c.model === f.model);
+    expect(call.prompt).not.toContain("PRODUCT_CONTEXT {");
+    expect(call.prompt).toContain("Some optional product context was omitted");
+  });
+
   test("an opted-in local tree goes to Contributor without tracker or ambient data", () => {
     const f = primaryProject();
     const result = f.run({LIMIT_PASS: "none"});

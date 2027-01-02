@@ -205,6 +205,7 @@ export interface ReviewRoundPolicy {
 }
 
 export interface ReviewRoundAuditPass {
+  product?: import("./product-context.ts").ProductEvidence;
   pass: ReviewPersonaName;
   summary: string;
   coverage: ReviewCoverage;
@@ -2037,6 +2038,12 @@ function isReviewRoundAuditPassArray(input: unknown): input is ReviewRoundAuditP
         isReviewCoverage(pass.coverage) &&
         (pass.elapsedMs === undefined || typeof pass.elapsedMs === "number") &&
         (pass.tokens === undefined || isReviewPassTokens(pass.tokens)) &&
+        (pass.product === undefined || (Array.isArray(pass.product) && pass.product.every(page =>
+          isRecord(page) && (page.root === "project" || page.root === "data") &&
+          typeof page.path === "string" && typeof page.revision === "string" &&
+          typeof page.digest === "string" && /^[a-f0-9]{64}$/.test(page.digest) &&
+          isStringArray(page.roles) && page.roles.every(role => role === "Value proposition" || role === "Capability")
+        ))) &&
         (pass.model === undefined || typeof pass.model === "string") &&
         (pass.effort === undefined || typeof pass.effort === "string"),
     )

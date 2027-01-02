@@ -21,6 +21,12 @@ or files instead of building them. Before planning against code you don't unders
 it actually works rather than guessing from names. → `research`. Agree a design before
 implementing non-trivial work the user has not fully specified. → `spec`.
 
+**Exercise product judgment.** Understand who benefits and how. Honor every commitment
+and consider the actual user journey even when all listed criteria pass. Use discretion
+within agreed scope. Surface material conflicts or opportunities without quietly
+expanding scope or overriding settled decisions. For linked specs read the product
+context in the handoff, including when resuming in a fresh session.
+
 ## Publication privacy
 **Hard:** In any project intended for sharing, even while private, use synthetic people,
 projects, hosts, accounts, domains and paths. Reuse shared fixtures where available.
@@ -60,8 +66,8 @@ editing someone else's text, substitute the hyphen and leave their wording alone
 a failing test, or swallow the error it exposes. If the test itself is wrong, fix it as its own
 step with the reason stated, never silently in the change that makes it pass.
 
-A test is worth more once you have seen it fail for the right reason: for a bug fix or new
-behavior, watch the new test fail before the change makes it pass. Use TDD when asked.
+Choose testing techniques and sequence to suit the work. Honor explicit user and
+project requirements.
 
 **Hard: no unverified claims.** Don't call anything done, fixed, or passing without running the
 original check and showing its output; a report that work or a procedure was done, yours or a
